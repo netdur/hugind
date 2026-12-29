@@ -39,6 +39,7 @@ async fn run_process(
     if let Some(wd) = &perm.working_dir {
         command.current_dir(wd);
     }
+    command.kill_on_drop(true);
 
     let timeout = perm.timeout.as_deref().and_then(parse_duration_string);
 
@@ -269,6 +270,8 @@ mod tests {
         assert!(ensure_program_allowed("echo", &perm).is_ok());
         let err = ensure_program_allowed("rm", &perm).expect_err("must reject");
         assert!(err.contains("blacklisted"));
+        let err_path = ensure_program_allowed("/bin/rm", &perm).expect_err("must reject full path");
+        assert!(err_path.contains("blacklisted"));
     }
 
     #[test]

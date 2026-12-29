@@ -18,7 +18,7 @@ unsafe impl Sync for Context {}
 impl Context {
     pub fn new(model: &Model, params: &ContextParams) -> Result<Self> {
         let c_params = params.to_c_params();
-        let ptr = unsafe { llama_cpp::llama_new_context_with_model(model.as_ptr(), c_params) };
+        let ptr = unsafe { llama_cpp::llama_init_from_model(model.as_ptr(), c_params) };
 
         let non_null = ffi_guard::ensure_non_null(ptr, "Failed to create context")?;
 

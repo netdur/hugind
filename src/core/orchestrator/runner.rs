@@ -348,7 +348,7 @@ async fn run_workflow_v2(
     let failed: Vec<&Task> = queue
         .all_tasks()
         .into_iter()
-        .filter(|t| t.status == TaskStatus::Failed)
+        .filter(|t| t.status != TaskStatus::Completed)
         .collect();
     let success = failed.is_empty();
 
@@ -392,7 +392,7 @@ async fn run_workflow_v2(
 
 // ── Core Agent Execution ────────────────────────────────────────────────────
 
-async fn run_agent(
+pub async fn run_agent(
     agent_root: &Path,
     entry_path: &Path,
     runtime_cwd: &Path,
@@ -664,7 +664,14 @@ async fn run_agentic_loop_with_js(
         let raw_content = message.get("content").and_then(|c| c.as_str()).unwrap_or("");
         // Strip thinking tags for tool parsing and output, but keep raw in message history
         let content = strip_thinking(raw_content);
-        if trace { eprintln!("[trace] turn {}: content_len={} first_150={}", turn, content.len(), &content[..content.len().min(150)]); }
+        if trace {
+            eprintln!(
+                "[trace] turn {}: content_len={} first_150={}",
+                turn,
+                content.len(),
+                crate::core::runtime::util::truncate_utf8_prefix(&content, 150)
+            );
+        }
 
         messages.push(serde_json::json!({"role": "assistant", "content": raw_content}));
 
@@ -684,7 +691,14 @@ async fn run_agentic_loop_with_js(
         for tc in &tool_calls {
             let args_str = serde_json::to_string(&tc.args).unwrap_or_default();
             events::emit(AgentEvent::ToolCall { name: tc.name.clone(), args: tc.args.clone() });
-            if trace { eprintln!("[trace] turn {}: exec {} args={}", turn, tc.name, &args_str[..args_str.len().min(80)]); }
+            if trace {
+                eprintln!(
+                    "[trace] turn {}: exec {} args={}",
+                    turn,
+                    tc.name,
+                    crate::core::runtime::util::truncate_utf8_prefix(&args_str, 80)
+                );
+            }
             if let Some(l) = logger {
                 l.log_line(format!("agentic.tool_call name={} args_len={}", tc.name, args_str.len()));
             }
@@ -713,7 +727,11 @@ async fn run_agentic_loop_with_js(
 
             let duration_ms = tool_start.elapsed().as_millis() as u64;
             let result_for_event = if result_str.len() > 2048 {
-                format!("{}...[truncated, {} bytes total]", &result_str[..2048], result_str.len())
+                format!(
+                    "{}...[truncated, {} bytes total]",
+                    crate::core::runtime::util::truncate_utf8_prefix(&result_str, 2048),
+                    result_str.len()
+                )
             } else {
                 result_str.clone()
             };

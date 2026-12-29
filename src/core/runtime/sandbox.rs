@@ -50,17 +50,20 @@ pub fn macos_sandbox_profile(perm: &ShellPermission) -> String {
 
     // Working directory access
     if let Some(wd) = &perm.working_dir {
-        rules.push(format!("(allow file-read* (subpath \"{}\"))", wd));
-        rules.push(format!("(allow file-write* (subpath \"{}\"))", wd));
+        let escaped = escape_sbpl_string(wd);
+        rules.push(format!("(allow file-read* (subpath \"{}\"))", escaped));
+        rules.push(format!("(allow file-write* (subpath \"{}\"))", escaped));
     }
 
     // Home directory read access (for tools, configs, etc.)
     if let Some(home) = dirs::home_dir() {
-        rules.push(format!(
-            "(allow file-read* (subpath \"{}\"))",
-            home.display()
-        ));
+        let escaped = escape_sbpl_string(&home.display().to_string());
+        rules.push(format!("(allow file-read* (subpath \"{}\"))", escaped));
     }
 
     rules.join("\n")
+}
+
+fn escape_sbpl_string(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
 }

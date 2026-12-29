@@ -46,20 +46,48 @@ pub struct Session {
 pub struct KvCacheManager {
     pub sessions: RwLock<HashMap<String, Session>>,
     pub unified_memory_mode: bool,
+    pub disable_disk_cache: bool,
+    pub disk_cache_ttl: Option<std::time::Duration>,
 }
 
 impl KvCacheManager {
     pub fn new(unified_memory_mode: bool) -> Self {
+        Self::with_disk_policy(unified_memory_mode, false, None)
+    }
+
+    pub fn with_disk_policy(
+        unified_memory_mode: bool,
+        disable_disk_cache: bool,
+        disk_cache_ttl: Option<std::time::Duration>,
+    ) -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
             unified_memory_mode,
+            disable_disk_cache,
+            disk_cache_ttl,
         }
+    }
+
+    fn sanitize_session_filename(id: &str) -> String {
+        id.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
     }
 
     pub fn register_session(&self, id: String, _tokens: Vec<Token>, n_keep: usize) {
         let mut sessions = self.sessions.write();
         if !sessions.contains_key(&id) {
-            let disk_path = paths::sessions_dir().join(format!("{}.bin", id));
+            let disk_path = if self.disable_disk_cache {
+                None
+            } else {
+                Some(paths::sessions_dir().join(format!("{}.bin", Self::sanitize_session_filename(&id))))
+            };
             sessions.insert(
                 id.clone(),
                 Session {
@@ -68,7 +96,7 @@ impl KvCacheManager {
                     last_used: std::time::Instant::now(),
                     ram_state: None,
                     ram_kv_head: None,
-                    disk_path: Some(disk_path),
+                    disk_path,
                     pending_action: None,
                     tokens: Vec::new(),
                     n_keep,
@@ -120,7 +148,7 @@ impl KvCacheManager {
             .ok_or(Error::BackendError("Session not found".to_string()))?;
         session.vram_seq_id = None;
 
-        if unified {
+        if unified && !self.disable_disk_cache {
             if let Some(path) = &disk_path {
                 Self::write_state_file(path, &state_data, kv_head as u32, n_keep as u32)?;
                 session.disk_path = Some(path.clone());
@@ -160,23 +188,38 @@ impl KvCacheManager {
             return Ok(restored);
         }
 
-        if let Some(path) = &session.disk_path {
-            let (data, n_tokens, n_keep) = Self::read_state_file(path)?;
+        if !self.disable_disk_cache {
+            if let Some(path) = &session.disk_path {
+                if let Some(ttl) = self.disk_cache_ttl {
+                    if let Ok(meta) = std::fs::metadata(path) {
+                        if let Ok(modified) = meta.modified() {
+                            if modified.elapsed().map(|age| age > ttl).unwrap_or(false) {
+                                let _ = std::fs::remove_file(path);
+                                session.disk_path = None;
+                                return Err(Error::BackendError(
+                                    "Disk state expired past TTL".to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                let (data, n_tokens, n_keep) = Self::read_state_file(path)?;
 
-            if (n_tokens as usize) > session.tokens.len() {
-                return Err(Error::BackendError(
-                    "Disk state has more tokens than intent history".to_string(),
-                ));
+                if (n_tokens as usize) > session.tokens.len() {
+                    return Err(Error::BackendError(
+                        "Disk state has more tokens than intent history".to_string(),
+                    ));
+                }
+
+                ctx.state_seq_set_data(seq_id, &data);
+                session.tier = CacheTier::Vram;
+                session.n_keep = n_keep as usize;
+                session.vram_seq_id = Some(seq_id);
+
+                let restored = n_tokens as usize;
+                session.kv_head = restored;
+                return Ok(restored);
             }
-
-            ctx.state_seq_set_data(seq_id, &data);
-            session.tier = CacheTier::Vram;
-            session.n_keep = n_keep as usize;
-            session.vram_seq_id = Some(seq_id);
-
-            let restored = n_tokens as usize;
-            session.kv_head = restored;
-            return Ok(restored);
         }
 
         Err(Error::BackendError(
@@ -246,6 +289,11 @@ impl KvCacheManager {
         session_id: &str,
         path: &str,
     ) -> Result<()> {
+        if self.disable_disk_cache {
+            return Err(Error::BackendError(
+                "Disk KV cache is disabled by server policy".to_string(),
+            ));
+        }
         let mut sessions = self.sessions.write();
         let session = sessions
             .get_mut(session_id)
@@ -267,6 +315,11 @@ impl KvCacheManager {
     }
 
     pub fn save_ram_to_disk(&self, session_id: &str, path: &str) -> Result<()> {
+        if self.disable_disk_cache {
+            return Err(Error::BackendError(
+                "Disk KV cache is disabled by server policy".to_string(),
+            ));
+        }
         let mut sessions = self.sessions.write();
         let session = sessions
             .get_mut(session_id)

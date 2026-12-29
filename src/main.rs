@@ -120,5 +120,28 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        Commands::Acp {
+            url,
+            api_key,
+            model,
+            max_turns,
+        } => {
+            let mut cfg = hugind::acp::AcpConfig::default();
+            if let Some(u) = url {
+                cfg.server_url = u;
+            }
+            if api_key.is_some() {
+                cfg.api_key = api_key;
+            }
+            if model.is_some() {
+                cfg.model = model;
+            }
+            cfg.max_turns = max_turns;
+
+            if let Err(e) = hugind::acp::run(cfg).await {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        }
     }
 }

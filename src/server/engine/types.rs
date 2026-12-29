@@ -40,6 +40,8 @@ pub enum EventKind {
     Finish {
         request: RequestHandle,
         reason: StopReason,
+        prompt_tokens: u32,
+        completion_tokens: u32,
     },
 
     Embedding {

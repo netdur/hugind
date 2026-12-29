@@ -1,7 +1,14 @@
 server:
   host: "0.0.0.0"
   port: 8080
-  # api_key: ""
+  # api_key: ""                  # legacy single admin key
+  # api_keys:                    # named keys with RBAC (role: inference | admin)
+  #   - id: "app-client"
+  #     key: "replace-me"
+  #     role: "inference"
+  # cors_allowed_origins: []     # [] = no wildcard CORS, ["*"] = permissive, or explicit origins
+  # request_timeout_secs: 300    # optional per-request timeout (504 on expiry)
+  # audit_log_path: ""           # optional JSONL audit log path (excludes prompt bodies)
   # max_slots: 4
   system_prompt: "You are a helpful assistant."
   # system_prompt_file: ""
@@ -26,6 +33,8 @@ model:
   tensor_split: []               # e.g. [3,1]
 
   vocab_only: false
+  # load_mode: auto              # auto|none|mmap|mlock|mmap_mlock|direct_io (overrides use_mmap/use_mlock/use_direct_io)
+  lazy_mode: auto                # off|auto|on (on-demand reading for large tensors)
   use_mmap: true
   use_direct_io: false
   use_mlock: false
@@ -59,11 +68,13 @@ context:
   yarn_orig_ctx: 0
 
   # KV cache
-  cache_type_k: f16              # f32|f16|q4_0|q4_1|q5_0|q5_1|q8_0
+  cache_type_k: f16              # f32|f16|f8_e4m3|q4_0|q4_1|q5_0|q5_1|q8_0
   cache_type_v: f16
   offload_kqv: true
   kv_unified: true
   swa_full: true
+  moe_cache_mib: 0               # GPU cache in MiB for host-memory MoE experts (0 = disabled)
+  moe_cache_cpu_share: 0.0       # fraction of MoE cache misses computed on CPU (0.0 = upload all)
 
   # Execution / perf
   op_offload: true

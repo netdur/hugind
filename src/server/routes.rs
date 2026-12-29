@@ -24,6 +24,238 @@ use crate::shared::paths;
 use base64::Engine;
 use std::time::Duration;
 
+struct KeyConcurrencyGuard {
+    key_id: String,
+    inflight: Arc<parking_lot::Mutex<std::collections::HashMap<String, usize>>>,
+}
+
+impl Drop for KeyConcurrencyGuard {
+    fn drop(&mut self) {
+        let mut map = self.inflight.lock();
+        if let Some(count) = map.get_mut(&self.key_id) {
+            if *count <= 1 {
+                map.remove(&self.key_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+fn try_acquire_key_slot(
+    state: &AppState,
+    auth: Option<&crate::server::AuthenticatedKey>,
+) -> Result<Option<KeyConcurrencyGuard>, Response> {
+    let Some(auth) = auth else {
+        return Ok(None);
+    };
+    let Some(limit) = auth
+        .max_concurrent_requests
+        .or(state.max_concurrent_per_key)
+        .filter(|&n| n > 0)
+    else {
+        return Ok(None);
+    };
+
+    let mut map = state.key_inflight.lock();
+    let count = map.entry(auth.id.clone()).or_insert(0);
+    if *count >= limit {
+        state
+            .metrics
+            .rate_limited_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Err(openai_error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!(
+                "Too many concurrent requests for API key '{}' (limit: {})",
+                auth.id, limit
+            ),
+            "rate_limit_exceeded",
+            None,
+            Some("max_concurrent_requests"),
+        ));
+    }
+    *count += 1;
+    Ok(Some(KeyConcurrencyGuard {
+        key_id: auth.id.clone(),
+        inflight: state.key_inflight.clone(),
+    }))
+}
+
+fn scope_session_id(
+    raw: Option<String>,
+    auth: Option<&crate::server::AuthenticatedKey>,
+) -> Option<String> {
+    match (raw, auth) {
+        (Some(sid), Some(a)) => Some(format!("{}::{}", a.id, sid)),
+        (raw, None) => raw,
+        (None, _) => None,
+    }
+}
+
+struct CancelOnDrop {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    metrics: Arc<crate::server::state::ServerMetrics>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(
+        flag: Arc<std::sync::atomic::AtomicBool>,
+        metrics: Arc<crate::server::state::ServerMetrics>,
+    ) -> Self {
+        Self {
+            flag,
+            metrics,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.metrics
+                .client_disconnects_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+pub async fn healthz() -> impl IntoResponse {
+    (StatusCode::OK, Json(serde_json::json!({ "status": "ok" })))
+}
+
+pub async fn readyz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if state
+        .engine_ready
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ready" })),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "status": "initializing" })),
+        )
+    }
+}
+
+pub async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    use std::sync::atomic::Ordering;
+
+    let ready = if state.engine_ready.load(Ordering::Acquire) {
+        1
+    } else {
+        0
+    };
+
+    let (vram_sessions, ram_sessions, ram_bytes) = {
+        let sessions = state.kv_manager.sessions.read();
+        let vram = sessions
+            .values()
+            .filter(|s| s.tier == crate::engine::kv_cache::CacheTier::Vram)
+            .count();
+        let ram = sessions
+            .values()
+            .filter(|s| s.tier == crate::engine::kv_cache::CacheTier::Ram)
+            .count();
+        let bytes: u64 = sessions
+            .values()
+            .filter_map(|s| s.ram_state.as_ref())
+            .map(|v| v.len() as u64)
+            .sum();
+        (vram, ram, bytes)
+    };
+
+    let stats = state.engine_stats.read().clone();
+    let m = &state.metrics;
+
+    let body = format!(
+        "# HELP hugind_ready Whether the inference engine is initialized and ready (1 or 0)\n\
+         # TYPE hugind_ready gauge\n\
+         hugind_ready {ready}\n\
+         # HELP hugind_http_requests_total Total HTTP requests handled\n\
+         # TYPE hugind_http_requests_total counter\n\
+         hugind_http_requests_total {http_total}\n\
+         # HELP hugind_http_requests_inflight Currently in-flight HTTP requests\n\
+         # TYPE hugind_http_requests_inflight gauge\n\
+         hugind_http_requests_inflight {http_inflight}\n\
+         # HELP hugind_http_requests_errors_total Total HTTP 5xx responses\n\
+         # TYPE hugind_http_requests_errors_total counter\n\
+         hugind_http_requests_errors_total {http_errors}\n\
+         # HELP hugind_engine_queue_rejected_total Requests rejected because the engine queue was full\n\
+         # TYPE hugind_engine_queue_rejected_total counter\n\
+         hugind_engine_queue_rejected_total {queue_rejected}\n\
+         # HELP hugind_client_disconnects_total Active generations cancelled due to client disconnect or timeout\n\
+         # TYPE hugind_client_disconnects_total counter\n\
+         hugind_client_disconnects_total {disconnects}\n\
+         # HELP hugind_requests_processing Active requests currently processing in the engine\n\
+         # TYPE hugind_requests_processing gauge\n\
+         hugind_requests_processing {req_proc}\n\
+         # HELP hugind_requests_waiting Requests waiting in the engine queue\n\
+         # TYPE hugind_requests_waiting gauge\n\
+         hugind_requests_waiting {req_wait}\n\
+         # HELP hugind_slots_active Active KV slots\n\
+         # TYPE hugind_slots_active gauge\n\
+         hugind_slots_active {slots_active}\n\
+         # HELP hugind_slots_total Total configured KV slots\n\
+         # TYPE hugind_slots_total gauge\n\
+         hugind_slots_total {slots_total}\n\
+         # HELP hugind_tokens_per_sec_total Aggregate decode throughput in tokens/sec\n\
+         # TYPE hugind_tokens_per_sec_total gauge\n\
+         hugind_tokens_per_sec_total {tps_total:.4}\n\
+         # HELP hugind_kv_cache_vram_sessions Sessions currently resident in VRAM\n\
+         # TYPE hugind_kv_cache_vram_sessions gauge\n\
+         hugind_kv_cache_vram_sessions {vram_sessions}\n\
+         # HELP hugind_kv_cache_ram_sessions Sessions currently resident in RAM\n\
+         # TYPE hugind_kv_cache_ram_sessions gauge\n\
+         hugind_kv_cache_ram_sessions {ram_sessions}\n\
+         # HELP hugind_kv_cache_ram_bytes Total bytes stored in RAM KV cache\n\
+         # TYPE hugind_kv_cache_ram_bytes gauge\n\
+         hugind_kv_cache_ram_bytes {ram_bytes}\n\
+         # HELP hugind_rate_limited_total Requests rejected due to per-key concurrency limits\n\
+         # TYPE hugind_rate_limited_total counter\n\
+         hugind_rate_limited_total {rate_limited}\n\
+         # HELP hugind_prompt_tokens_total Total prompt tokens processed\n\
+         # TYPE hugind_prompt_tokens_total counter\n\
+         hugind_prompt_tokens_total {prompt_tokens}\n\
+         # HELP hugind_completion_tokens_total Total completion tokens generated\n\
+         # TYPE hugind_completion_tokens_total counter\n\
+         hugind_completion_tokens_total {completion_tokens}\n",
+        http_total = m.http_requests_total.load(Ordering::Relaxed),
+        http_inflight = m.http_requests_inflight.load(Ordering::Relaxed),
+        http_errors = m.http_requests_errors_total.load(Ordering::Relaxed),
+        queue_rejected = m.engine_queue_rejected_total.load(Ordering::Relaxed),
+        disconnects = m.client_disconnects_total.load(Ordering::Relaxed),
+        req_proc = stats.requests_processing,
+        req_wait = stats.requests_waiting,
+        slots_active = stats.slots_active,
+        slots_total = stats.slots_total,
+        tps_total = stats.tokens_per_sec_total,
+        rate_limited = m.rate_limited_total.load(Ordering::Relaxed),
+        prompt_tokens = m.prompt_tokens_total.load(Ordering::Relaxed),
+        completion_tokens = m.completion_tokens_total.load(Ordering::Relaxed),
+    );
+
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+}
+
 const JSON_GRAMMAR: &str = r#"
 root   ::= object
 value  ::= object | array | string | number | ("true" | "false" | "null") ws
@@ -225,6 +457,35 @@ fn classify_chat_error(message: &str) -> (StatusCode, serde_json::Value) {
 
 const MAX_IMAGE_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB
 
+fn decode_audio_bytes(raw: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Empty input_audio data".to_string());
+    }
+    let data_part = if trimmed.starts_with("data:") {
+        let (_, b64) = trimmed
+            .split_once("base64,")
+            .ok_or("Invalid audio data URL (missing base64)".to_string())?;
+        b64.trim()
+    } else {
+        trimmed
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_part.as_bytes())
+        .map_err(|e| format!("Failed to decode base64 audio: {}", e))?;
+    if bytes.is_empty() {
+        return Err("Decoded audio payload is empty".to_string());
+    }
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "Audio payload too large ({} bytes, max {})",
+            bytes.len(),
+            MAX_IMAGE_BYTES
+        ));
+    }
+    Ok(bytes)
+}
+
 async fn load_image_bytes(url: &str) -> Result<Vec<u8>, String> {
     if url.starts_with("data:") {
         let (_, data_part) = url
@@ -317,6 +578,7 @@ fn is_link_local(addr: &std::net::IpAddr) -> bool {
 
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
+    auth: Option<axum::Extension<crate::server::AuthenticatedKey>>,
     headers: HeaderMap,
     Json(payload): Json<ChatCompletionRequest>,
 ) -> impl IntoResponse {
@@ -334,9 +596,30 @@ pub async fn chat_completions(
         return (StatusCode::BAD_REQUEST, "Messages cannot be empty").into_response();
     }
 
-    let session_id = extract_session_id(&headers);
-    let parent_id = extract_nonempty_header(&headers, "x-parent-id");
+    let auth_ref = auth.as_ref().map(|ext| &ext.0);
+    let key_slot_guard = match try_acquire_key_slot(state.as_ref(), auth_ref) {
+        Ok(guard) => guard,
+        Err(resp) => return resp,
+    };
+
+    let session_id = scope_session_id(extract_session_id(&headers), auth_ref);
+    let parent_id = scope_session_id(extract_nonempty_header(&headers, "x-parent-id"), auth_ref);
     let fresh_session = parse_bool_header(&headers, "x-fresh-session");
+
+    // Multi-model routing: if `payload.model` matches a configured upstream route,
+    // transparently forward the request (including SSE streaming & scoped session ID).
+    if let Some(route) = find_upstream_model_route(state.as_ref(), &payload.model) {
+        return proxy_chat_completion(
+            state.as_ref(),
+            route,
+            &payload,
+            session_id.as_deref(),
+            parent_id.as_deref(),
+            headers.get("x-request-id").and_then(|v| v.to_str().ok()),
+            key_slot_guard,
+        )
+        .await;
+    }
 
     let mut params = RequestParams::default();
     params.sampling = state.sampling_defaults.clone();
@@ -370,18 +653,89 @@ pub async fn chat_completions(
                                 }
                             }
                         }
+                        MultimodalContent::InputAudio { input_audio } => {
+                            match decode_audio_bytes(&input_audio.data) {
+                                Ok(data) => {
+                                    images.push(data);
+                                    content.push_str(MTMD_MEDIA_MARKER);
+                                }
+                                Err(e) => {
+                                    return (StatusCode::BAD_REQUEST, e).into_response();
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        messages.push(Message::new(&msg.role, &content));
+
+        if msg.role.eq_ignore_ascii_case("assistant") {
+            if let Some(calls) = &msg.tool_calls {
+                for call in calls {
+                    let args_val: serde_json::Value = serde_json::from_str(&call.function.arguments)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    let call_json = serde_json::json!({
+                        "name": call.function.name,
+                        "args": args_val
+                    });
+                    if !content.is_empty() {
+                        content.push('\n');
+                    }
+                    content.push_str(&format!("<tool_call>{}</tool_call>", call_json));
+                }
+            }
+            messages.push(Message::new("assistant", &content));
+        } else if msg.role.eq_ignore_ascii_case("tool") {
+            let tool_name = msg.name.as_deref().unwrap_or("tool");
+            let call_id = msg.tool_call_id.as_deref().unwrap_or("");
+            let formatted = if call_id.is_empty() {
+                format!("<tool_response name=\"{}\">\n{}\n</tool_response>", tool_name, content)
+            } else {
+                format!(
+                    "<tool_response id=\"{}\" name=\"{}\">\n{}\n</tool_response>",
+                    call_id, tool_name, content
+                )
+            };
+            messages.push(Message::new("user", &formatted));
+        } else {
+            messages.push(Message::new(&msg.role, &content));
+        }
     }
 
     if !has_system_message {
         if let Some(system_prompt) = &state.system_prompt {
             if should_apply_system_prompt(state.as_ref(), session_id.as_deref(), fresh_session) {
                 messages.insert(0, Message::new("system", system_prompt));
+                has_system_message = true;
             }
+        }
+    }
+
+    let tool_choice_none = payload
+        .tool_choice
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .map(|s| s.eq_ignore_ascii_case("none"))
+        .unwrap_or(false);
+    let active_tools: &[ToolDefinition] = if tool_choice_none {
+        &[]
+    } else {
+        payload.tools.as_deref().unwrap_or(&[])
+    };
+    let has_tools = !active_tools.is_empty();
+
+    if has_tools {
+        let is_gemma = state.thinking_markers.close == "<channel|>";
+        let tools_block = format_tools_system_block(active_tools, is_gemma);
+        if has_system_message {
+            if let Some(sys_msg) = messages
+                .iter_mut()
+                .find(|m| m.role.eq_ignore_ascii_case("system"))
+            {
+                sys_msg.content.push_str(&tools_block);
+            }
+        } else {
+            messages.insert(0, Message::new("system", tools_block.trim_start()));
         }
     }
 
@@ -454,17 +808,40 @@ pub async fn chat_completions(
     let (response_tx, mut response_rx) = mpsc::unbounded_channel();
 
     let mut req = Request::new(params);
+    let cancel_flag = req.cancel_flag.clone();
     req.response_tx = Some(response_tx);
 
-    if state.engine_tx.send(req).await.is_err() {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Engine buffer full or closed",
-        )
-            .into_response();
+    if let Err(err) = state.engine_tx.try_send(req) {
+        match err {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                state
+                    .metrics
+                    .engine_queue_rejected_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return openai_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Server busy: inference queue is full",
+                    "server_overloaded",
+                    None,
+                    None,
+                );
+            }
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Engine buffer full or closed",
+                )
+                    .into_response();
+            }
+        }
     }
 
     let is_stream = payload.stream.unwrap_or(false);
+    let include_stream_usage = payload
+        .stream_options
+        .as_ref()
+        .and_then(|o| o.include_usage)
+        .unwrap_or(false);
     let model_id = payload.model.clone();
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -472,31 +849,135 @@ pub async fn chat_completions(
         .as_secs();
 
     if is_stream {
+        let mut cancel_guard = CancelOnDrop::new(cancel_flag, state.metrics.clone());
+        let metrics = state.metrics.clone();
         let stream = async_stream::stream! {
+            let _key_slot_guard = key_slot_guard;
+            let mut tool_hold_buf = String::new();
+            let mut in_tool_block = false;
+
             while let Some(event) = response_rx.recv().await {
                 match event.kind {
                     EventKind::Text { text, request } => {
-                        let chunk = ChatCompletionChunk {
-                            id: request.id().to_string(),
-                            object: "chat.completion.chunk".to_string(),
-                            created,
-                            model: model_id.clone(),
-                            choices: vec![ChatCompletionChunkChoice {
-                                index: 0,
-                                delta: ChatCompletionChunkDelta {
-                                    role: None,
-                                    content: Some(text),
-                                },
-                                finish_reason: None,
-                            }],
+                        let emit_text = if !has_tools {
+                            Some(text)
+                        } else if in_tool_block {
+                            tool_hold_buf.push_str(&text);
+                            None
+                        } else {
+                            tool_hold_buf.push_str(&text);
+                            if let Some(tag_pos) = find_tool_call_start(&tool_hold_buf) {
+                                in_tool_block = true;
+                                let prefix = tool_hold_buf[..tag_pos].to_string();
+                                tool_hold_buf.drain(..tag_pos);
+                                if prefix.is_empty() { None } else { Some(prefix) }
+                            } else {
+                                // Keep up to 14 bytes in case a tool-call opening tag spans chunks
+                                let safe_len = safe_prefix_before_possible_tag(&tool_hold_buf, 14);
+                                if safe_len > 0 {
+                                    let prefix = tool_hold_buf[..safe_len].to_string();
+                                    tool_hold_buf.drain(..safe_len);
+                                    Some(prefix)
+                                } else {
+                                    None
+                                }
+                            }
                         };
-                        match serde_json::to_string(&chunk) {
 
-                            Ok(data) => yield Ok::<_, axum::BoxError>(SseEvent::default().data(data)),
-                            Err(_) => break,
+                        if let Some(content_delta) = emit_text {
+                            let chunk = ChatCompletionChunk {
+                                id: request.id().to_string(),
+                                object: "chat.completion.chunk".to_string(),
+                                created,
+                                model: model_id.clone(),
+                                choices: vec![ChatCompletionChunkChoice {
+                                    index: 0,
+                                    delta: ChatCompletionChunkDelta {
+                                        role: None,
+                                        content: Some(content_delta),
+                                        tool_calls: None,
+                                    },
+                                    finish_reason: None,
+                                }],
+                                usage: None,
+                            };
+                            match serde_json::to_string(&chunk) {
+                                Ok(data) => yield Ok::<_, axum::BoxError>(SseEvent::default().data(data)),
+                                Err(_) => break,
+                            }
                         }
                     }
-                    EventKind::Finish { request, reason } => {
+                    EventKind::Finish { request, reason, prompt_tokens, completion_tokens } => {
+                        cancel_guard.disarm();
+                        metrics
+                            .prompt_tokens_total
+                            .fetch_add(prompt_tokens as u64, std::sync::atomic::Ordering::Relaxed);
+                        metrics
+                            .completion_tokens_total
+                            .fetch_add(completion_tokens as u64, std::sync::atomic::Ordering::Relaxed);
+                        let mut final_finish_reason = format!("{:?}", reason);
+
+                        if has_tools && !tool_hold_buf.is_empty() {
+                            let (remaining_text, parsed_calls) = extract_openai_tool_calls(&tool_hold_buf);
+                            if !remaining_text.is_empty() {
+                                let text_chunk = ChatCompletionChunk {
+                                    id: request.id().to_string(),
+                                    object: "chat.completion.chunk".to_string(),
+                                    created,
+                                    model: model_id.clone(),
+                                    choices: vec![ChatCompletionChunkChoice {
+                                        index: 0,
+                                        delta: ChatCompletionChunkDelta {
+                                            role: None,
+                                            content: Some(remaining_text),
+                                            tool_calls: None,
+                                        },
+                                        finish_reason: None,
+                                    }],
+                                    usage: None,
+                                };
+                                if let Ok(data) = serde_json::to_string(&text_chunk) {
+                                    yield Ok(SseEvent::default().data(data));
+                                }
+                            }
+
+                            if let Some(calls) = parsed_calls {
+                                final_finish_reason = "tool_calls".to_string();
+                                let deltas: Vec<ToolCallDelta> = calls
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, c)| ToolCallDelta {
+                                        index: i as u32,
+                                        id: Some(c.id),
+                                        call_type: Some(c.call_type),
+                                        function: Some(ToolCallFunctionDelta {
+                                            name: Some(c.function.name),
+                                            arguments: Some(c.function.arguments),
+                                        }),
+                                    })
+                                    .collect();
+                                let tc_chunk = ChatCompletionChunk {
+                                    id: request.id().to_string(),
+                                    object: "chat.completion.chunk".to_string(),
+                                    created,
+                                    model: model_id.clone(),
+                                    choices: vec![ChatCompletionChunkChoice {
+                                        index: 0,
+                                        delta: ChatCompletionChunkDelta {
+                                            role: None,
+                                            content: None,
+                                            tool_calls: Some(deltas),
+                                        },
+                                        finish_reason: None,
+                                    }],
+                                    usage: None,
+                                };
+                                if let Ok(data) = serde_json::to_string(&tc_chunk) {
+                                    yield Ok(SseEvent::default().data(data));
+                                }
+                            }
+                        }
+
                         let chunk = ChatCompletionChunk {
                             id: request.id().to_string(),
                             object: "chat.completion.chunk".to_string(),
@@ -507,19 +988,40 @@ pub async fn chat_completions(
                                 delta: ChatCompletionChunkDelta {
                                     role: None,
                                     content: None,
+                                    tool_calls: None,
                                 },
-                                finish_reason: Some(format!("{:?}", reason)),
+                                finish_reason: Some(final_finish_reason),
                             }],
+                            usage: None,
                         };
                          match serde_json::to_string(&chunk) {
                             Ok(data) => yield Ok(SseEvent::default().data(data)),
                             Err(_) => break,
                         }
 
+                        if include_stream_usage {
+                            let usage_chunk = ChatCompletionChunk {
+                                id: request.id().to_string(),
+                                object: "chat.completion.chunk".to_string(),
+                                created,
+                                model: model_id.clone(),
+                                choices: Vec::new(),
+                                usage: Some(Usage {
+                                    prompt_tokens,
+                                    completion_tokens,
+                                    total_tokens: prompt_tokens.saturating_add(completion_tokens),
+                                }),
+                            };
+                            if let Ok(data) = serde_json::to_string(&usage_chunk) {
+                                yield Ok(SseEvent::default().data(data));
+                            }
+                        }
+
                         yield Ok(SseEvent::default().data("[DONE]"));
                         break;
                     }
                      EventKind::Error { message, .. } => {
+                         cancel_guard.disarm();
                          let (status, body) = classify_chat_error(&message);
                          let err_payload = serde_json::json!({
                             "status": status.as_u16(),
@@ -539,27 +1041,82 @@ pub async fn chat_completions(
             .keep_alive(axum::response::sse::KeepAlive::default())
             .into_response()
     } else {
+        let _key_slot_guard = key_slot_guard;
+        let mut cancel_guard = CancelOnDrop::new(cancel_flag, state.metrics.clone());
         let mut full_text = String::new();
         let mut finish_reason = None;
         let mut req_id = String::new();
+        let mut usage = None;
 
-        while let Some(event) = response_rx.recv().await {
-            match event.kind {
-                EventKind::Text { text, request } => {
-                    full_text.push_str(&text);
-                    req_id = request.id().to_string();
+        let collect_fut = async {
+            while let Some(event) = response_rx.recv().await {
+                match event.kind {
+                    EventKind::Text { text, request } => {
+                        full_text.push_str(&text);
+                        req_id = request.id().to_string();
+                    }
+                    EventKind::Finish {
+                        request,
+                        reason,
+                        prompt_tokens,
+                        completion_tokens,
+                    } => {
+                        req_id = request.id().to_string();
+                        finish_reason = Some(format!("{:?}", reason));
+                        state
+                            .metrics
+                            .prompt_tokens_total
+                            .fetch_add(prompt_tokens as u64, std::sync::atomic::Ordering::Relaxed);
+                        state.metrics.completion_tokens_total.fetch_add(
+                            completion_tokens as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        usage = Some(Usage {
+                            prompt_tokens,
+                            completion_tokens,
+                            total_tokens: prompt_tokens.saturating_add(completion_tokens),
+                        });
+                        break;
+                    }
+                    EventKind::Error { message, .. } => {
+                        let (status, body) = classify_chat_error(&message);
+                        return Err((status, Json(body)).into_response());
+                    }
+                    EventKind::Embedding { .. } => {}
                 }
-                EventKind::Finish { request, reason } => {
-                    req_id = request.id().to_string();
-                    finish_reason = Some(format!("{:?}", reason));
-                    break;
-                }
-                EventKind::Error { message, .. } => {
-                    let (status, body) = classify_chat_error(&message);
-                    return (status, Json(body)).into_response();
-                }
-                EventKind::Embedding { .. } => {}
             }
+            Ok(())
+        };
+
+        let result = if let Some(timeout) = state.request_timeout {
+            match tokio::time::timeout(timeout, collect_fut).await {
+                Ok(res) => res,
+                Err(_) => {
+                    return openai_error_response(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "Request timed out waiting for completion",
+                        "timeout",
+                        None,
+                        None,
+                    );
+                }
+            }
+        } else {
+            collect_fut.await
+        };
+
+        cancel_guard.disarm();
+        if let Err(err_resp) = result {
+            return err_resp;
+        }
+
+        let (final_content, parsed_tool_calls) = if has_tools {
+            extract_openai_tool_calls(&full_text)
+        } else {
+            (full_text, None)
+        };
+        if parsed_tool_calls.is_some() {
+            finish_reason = Some("tool_calls".to_string());
         }
 
         let response = ChatCompletionResponse {
@@ -571,14 +1128,180 @@ pub async fn chat_completions(
                 index: 0,
                 message: ChatCompletionChoiceMessage {
                     role: "assistant".to_string(),
-                    content: full_text,
+                    content: final_content,
+                    tool_calls: parsed_tool_calls,
                 },
                 finish_reason,
             }],
-            usage: None,
+            usage,
         };
         Json(response).into_response()
     }
+}
+
+fn format_tools_system_block(tools: &[ToolDefinition], is_gemma: bool) -> String {
+    let example_name = tools
+        .first()
+        .map(|t| t.function.name.as_str())
+        .unwrap_or("read_file");
+    let mut out = if is_gemma {
+        format!(
+            "\n\nYou have access to the following tools. Call a tool directly by its exact name using:\n\
+             <|tool_call>call:{example_name}{{\"param\":\"value\"}}<tool_call|>\n\
+             You may make multiple tool calls if needed. When you have the final answer, respond directly without tool call tags.\n\n\
+             Available tools:\n"
+        )
+    } else {
+        format!(
+            "\n\nYou have access to the following tools. To call a tool, respond with:\n\
+             <tool_call>{{\"name\":\"{example_name}\",\"args\":{{...}}}}</tool_call>\n\
+             You may make multiple tool calls if needed. When you have the final answer, respond directly without <tool_call> tags.\n\n\
+             Available tools:\n"
+        )
+    };
+    for tool in tools {
+        let f = &tool.function;
+        out.push_str(&format!("- {}", f.name));
+        if let Some(desc) = &f.description {
+            if !desc.trim().is_empty() {
+                out.push_str(&format!(": {}", desc.trim()));
+            }
+        }
+        out.push('\n');
+        if let Some(params) = &f.parameters {
+            if let Ok(schema) = serde_json::to_string(params) {
+                out.push_str(&format!("  parameters: {}\n", schema));
+            }
+        }
+    }
+    out
+}
+
+fn find_tool_call_start(text: &str) -> Option<usize> {
+    const TAGS: &[&str] = &["<tool_call>", "<|tool_call>", "<|tool_call|>"];
+    TAGS.iter().filter_map(|tag| text.find(tag)).min()
+}
+
+fn safe_prefix_before_possible_tag(text: &str, hold_tail: usize) -> usize {
+    if text.len() <= hold_tail {
+        return 0;
+    }
+    let mut cut = text.len() - hold_tail;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    cut
+}
+
+fn extract_openai_tool_calls(text: &str) -> (String, Option<Vec<ToolCall>>) {
+    let calls = crate::core::orchestrator::agentic::parse_tool_calls(text);
+    if calls.is_empty() {
+        return (text.to_string(), None);
+    }
+    let cleaned = crate::core::orchestrator::agentic::strip_tool_calls(text);
+    let openai_calls: Vec<ToolCall> = calls
+        .into_iter()
+        .enumerate()
+        .map(|(i, tc)| ToolCall {
+            id: format!("call_{}", i),
+            call_type: "function".to_string(),
+            function: ToolCallFunction {
+                name: tc.name,
+                arguments: serde_json::to_string(&tc.args).unwrap_or_else(|_| "{}".to_string()),
+            },
+        })
+        .collect();
+    (cleaned, Some(openai_calls))
+}
+
+fn find_upstream_model_route<'a>(
+    state: &'a AppState,
+    requested_model: &str,
+) -> Option<&'a crate::core::config::server::ModelRoute> {
+    let local_id = state
+        .config_name
+        .as_deref()
+        .or(state.model_name.as_deref())
+        .unwrap_or("");
+    if !local_id.is_empty() && requested_model == local_id {
+        return None;
+    }
+    state
+        .model_routes
+        .iter()
+        .find(|r| r.model == requested_model)
+}
+
+async fn proxy_chat_completion(
+    state: &AppState,
+    route: &crate::core::config::server::ModelRoute,
+    payload: &ChatCompletionRequest,
+    session_id: Option<&str>,
+    parent_id: Option<&str>,
+    request_id: Option<&str>,
+    key_slot_guard: Option<KeyConcurrencyGuard>,
+) -> Response {
+    let url = format!("{}/chat/completions", route.upstream_url.trim_end_matches('/'));
+    let mut req = state.proxy_client.post(&url).json(payload);
+    if let Some(key) = &route.api_key {
+        req = req.bearer_auth(key);
+    }
+    if let Some(sid) = session_id {
+        req = req.header("x-session-id", sid);
+    }
+    if let Some(pid) = parent_id {
+        req = req.header("x-parent-id", pid);
+    }
+    if let Some(rid) = request_id {
+        req = req.header("x-request-id", rid);
+    }
+    if let Some(timeout) = state.request_timeout {
+        req = req.timeout(timeout);
+    }
+
+    let upstream = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("Upstream model '{}' unreachable: {}", route.model, e),
+                "upstream_error",
+                Some("model"),
+                None,
+            );
+        }
+    };
+
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+
+    if payload.stream.unwrap_or(false) && status.is_success() {
+        let mut byte_stream = upstream.bytes_stream();
+        let body_stream = async_stream::stream! {
+            let _guard = key_slot_guard;
+            while let Some(chunk) = byte_stream.next().await {
+                yield chunk;
+            }
+        };
+        return axum::response::Response::builder()
+            .status(status)
+            .header(axum::http::header::CONTENT_TYPE, content_type)
+            .body(axum::body::Body::from_stream(body_stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let _guard = key_slot_guard;
+    let bytes = upstream.bytes().await.unwrap_or_default();
+    axum::response::Response::builder()
+        .status(status)
+        .header(axum::http::header::CONTENT_TYPE, content_type)
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelList> {
@@ -587,14 +1310,25 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelList> 
         .clone()
         .or_else(|| state.model_name.clone())
         .unwrap_or_else(|| "unknown".to_string());
+    let mut data = vec![ModelInfo {
+        id: model_id.clone(),
+        object: "model".to_string(),
+        created: 1677652288,
+        owned_by: "system".to_string(),
+    }];
+    for route in &state.model_routes {
+        if route.model != model_id {
+            data.push(ModelInfo {
+                id: route.model.clone(),
+                object: "model".to_string(),
+                created: 1677652288,
+                owned_by: "routed".to_string(),
+            });
+        }
+    }
     Json(ModelList {
         object: "list".to_string(),
-        data: vec![ModelInfo {
-            id: model_id,
-            object: "model".to_string(),
-            created: 1677652288,
-            owned_by: "system".to_string(),
-        }],
+        data,
     })
 }
 
@@ -956,11 +1690,17 @@ pub async fn embeddings(
         let mut req = Request::new(params);
         req.response_tx = Some(response_tx);
 
-        if state.engine_tx.send(req).await.is_err() {
+        if let Err(err) = state.engine_tx.try_send(req) {
+            if matches!(err, tokio::sync::mpsc::error::TrySendError::Full(_)) {
+                state
+                    .metrics
+                    .engine_queue_rejected_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return openai_error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Engine unavailable",
-                "server_error",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Engine unavailable or queue full",
+                "server_overloaded",
                 None,
                 None,
             );
@@ -1040,7 +1780,18 @@ mod tests {
             model: Arc::new(Model::dummy()),
             model_name: Some("test-model".to_string()),
             config_name: Some("test-config".to_string()),
-            api_key: None,
+            config_path: None,
+            api_key: Arc::new(parking_lot::RwLock::new(None)),
+            api_keys: Arc::new(parking_lot::RwLock::new(Vec::new())),
+            cors_allowed_origins: Vec::new(),
+            request_timeout: None,
+            audit_log_path: None,
+            max_concurrent_per_key: None,
+            key_inflight: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            model_routes: Vec::new(),
+            proxy_client: reqwest::Client::new(),
+            engine_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            metrics: Arc::new(crate::server::state::ServerMetrics::default()),
             embeddings_enabled: false,
             enable_thinking_default: false,
             thinking_budget_tokens_default: None,
@@ -1061,7 +1812,18 @@ mod tests {
                 model: Arc::new(Model::dummy()),
                 model_name: Some("test-model".to_string()),
                 config_name: Some("test-config".to_string()),
-                api_key: None,
+                config_path: None,
+                api_key: Arc::new(parking_lot::RwLock::new(None)),
+                api_keys: Arc::new(parking_lot::RwLock::new(Vec::new())),
+                cors_allowed_origins: Vec::new(),
+                request_timeout: None,
+                audit_log_path: None,
+                max_concurrent_per_key: None,
+                key_inflight: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+                model_routes: Vec::new(),
+                proxy_client: reqwest::Client::new(),
+                engine_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                metrics: Arc::new(crate::server::state::ServerMetrics::default()),
                 embeddings_enabled: false,
                 enable_thinking_default: false,
                 thinking_budget_tokens_default: None,
@@ -1082,7 +1844,18 @@ mod tests {
             model: Arc::new(Model::dummy()),
             model_name: Some("test-model".to_string()),
             config_name: Some("test-config".to_string()),
-            api_key: None,
+            config_path: None,
+            api_key: Arc::new(parking_lot::RwLock::new(None)),
+            api_keys: Arc::new(parking_lot::RwLock::new(Vec::new())),
+            cors_allowed_origins: Vec::new(),
+            request_timeout: None,
+            audit_log_path: None,
+            max_concurrent_per_key: None,
+            key_inflight: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            model_routes: Vec::new(),
+            proxy_client: reqwest::Client::new(),
+            engine_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            metrics: Arc::new(crate::server::state::ServerMetrics::default()),
             embeddings_enabled: true,
             enable_thinking_default: false,
             thinking_budget_tokens_default: None,
@@ -1103,7 +1876,18 @@ mod tests {
                 model: Arc::new(Model::dummy()),
                 model_name: Some("test-model".to_string()),
                 config_name: Some("test-config".to_string()),
-                api_key: None,
+                config_path: None,
+                api_key: Arc::new(parking_lot::RwLock::new(None)),
+                api_keys: Arc::new(parking_lot::RwLock::new(Vec::new())),
+                cors_allowed_origins: Vec::new(),
+                request_timeout: None,
+                audit_log_path: None,
+                max_concurrent_per_key: None,
+                key_inflight: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+                model_routes: Vec::new(),
+                proxy_client: reqwest::Client::new(),
+                engine_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                metrics: Arc::new(crate::server::state::ServerMetrics::default()),
                 embeddings_enabled: true,
                 enable_thinking_default: false,
                 thinking_budget_tokens_default: None,
@@ -1203,6 +1987,16 @@ mod tests {
             Some("active-session"),
             false
         ));
+    }
+
+    #[test]
+    fn decode_audio_bytes_accepts_raw_and_data_url() {
+        assert_eq!(decode_audio_bytes("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(
+            decode_audio_bytes("data:audio/wav;base64,aGVsbG8=").unwrap(),
+            b"hello"
+        );
+        assert!(decode_audio_bytes("").is_err());
     }
 
     #[tokio::test]
@@ -1369,11 +2163,13 @@ mod tests {
         let state = make_test_state();
         let resp = chat_completions(
             State(state),
+            None,
             HeaderMap::new(),
             Json(ChatCompletionRequest {
                 model: "test".to_string(),
                 messages: vec![],
                 stream: Some(false),
+            stream_options: None,
                 max_tokens: None,
                 temperature: None,
                 top_p: None,
@@ -1381,6 +2177,8 @@ mod tests {
                 presence_penalty: None,
                 stop: None,
                 response_format: None,
+            tools: None,
+            tool_choice: None,
                 enable_thinking: None,
                 thinking_budget_tokens: None,
             }),
@@ -1401,8 +2199,11 @@ mod tests {
                 role: "user".to_string(),
                 content: Content::Text("hello".to_string()),
                 name: None,
+                tool_calls: None,
+                tool_call_id: None,
             }],
             stream: Some(false),
+            stream_options: None,
             max_tokens: None,
             temperature: None,
             top_p: None,
@@ -1412,12 +2213,14 @@ mod tests {
             response_format: Some(ResponseFormat {
                 format_type: "json_object".to_string(),
             }),
+            tools: None,
+            tool_choice: None,
             enable_thinking: Some(true),
             thinking_budget_tokens: Some(77),
         };
 
         let route_task = tokio::spawn(async move {
-            chat_completions(State(state), HeaderMap::new(), Json(request))
+            chat_completions(State(state), None, HeaderMap::new(), Json(request))
                 .await
                 .into_response()
         });
@@ -1462,6 +2265,8 @@ mod tests {
                 kind: EventKind::Finish {
                     request: handle,
                     reason: StopReason::Eos,
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
                 },
             })
             .expect("send finish");
@@ -1482,8 +2287,11 @@ mod tests {
                 role: "user".to_string(),
                 content: Content::Text("hello".to_string()),
                 name: None,
+                tool_calls: None,
+                tool_call_id: None,
             }],
             stream: Some(true),
+            stream_options: None,
             max_tokens: Some(12),
             temperature: Some(0.3),
             top_p: Some(0.8),
@@ -1491,12 +2299,14 @@ mod tests {
             presence_penalty: None,
             stop: None,
             response_format: None,
+            tools: None,
+            tool_choice: None,
             enable_thinking: Some(false),
             thinking_budget_tokens: None,
         };
 
         let route_task = tokio::spawn(async move {
-            chat_completions(State(state), HeaderMap::new(), Json(request))
+            chat_completions(State(state), None, HeaderMap::new(), Json(request))
                 .await
                 .into_response()
         });
@@ -1524,6 +2334,8 @@ mod tests {
                 kind: EventKind::Finish {
                     request: handle,
                     reason: StopReason::Eos,
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
                 },
             })
             .expect("send finish");
@@ -1545,8 +2357,11 @@ mod tests {
                 role: "user".to_string(),
                 content: Content::Text("hello".to_string()),
                 name: None,
+                tool_calls: None,
+                tool_call_id: None,
             }],
             stream: Some(false),
+            stream_options: None,
             max_tokens: None,
             temperature: None,
             top_p: None,
@@ -1554,12 +2369,14 @@ mod tests {
             presence_penalty: None,
             stop: None,
             response_format: None,
+            tools: None,
+            tool_choice: None,
             enable_thinking: Some(false),
             thinking_budget_tokens: None,
         };
 
         let route_task = tokio::spawn(async move {
-            chat_completions(State(state), HeaderMap::new(), Json(request))
+            chat_completions(State(state), None, HeaderMap::new(), Json(request))
                 .await
                 .into_response()
         });
@@ -1575,6 +2392,8 @@ mod tests {
                 kind: EventKind::Finish {
                     request: handle,
                     reason: StopReason::Eos,
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
                 },
             })
             .expect("send finish");
@@ -1592,8 +2411,11 @@ mod tests {
                 role: "user".to_string(),
                 content: Content::Text("hello".to_string()),
                 name: None,
+                tool_calls: None,
+                tool_call_id: None,
             }],
             stream: Some(false),
+            stream_options: None,
             max_tokens: None,
             temperature: None,
             top_p: None,
@@ -1601,12 +2423,14 @@ mod tests {
             presence_penalty: None,
             stop: None,
             response_format: None,
+            tools: None,
+            tool_choice: None,
             enable_thinking: Some(false),
             thinking_budget_tokens: None,
         };
 
         let route_task = tokio::spawn(async move {
-            chat_completions(State(state), HeaderMap::new(), Json(request))
+            chat_completions(State(state), None, HeaderMap::new(), Json(request))
                 .await
                 .into_response()
         });
@@ -1622,6 +2446,8 @@ mod tests {
                 kind: EventKind::Finish {
                     request: handle,
                     reason: StopReason::Eos,
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
                 },
             })
             .expect("send finish");
@@ -1639,8 +2465,11 @@ mod tests {
                 role: "user".to_string(),
                 content: Content::Text("hello".to_string()),
                 name: None,
+                tool_calls: None,
+                tool_call_id: None,
             }],
             stream: Some(false),
+            stream_options: None,
             max_tokens: None,
             temperature: None,
             top_p: None,
@@ -1650,12 +2479,14 @@ mod tests {
             response_format: Some(ResponseFormat {
                 format_type: "json_object".to_string(),
             }),
+            tools: None,
+            tool_choice: None,
             enable_thinking: Some(false),
             thinking_budget_tokens: None,
         };
 
         let route_task = tokio::spawn(async move {
-            chat_completions(State(state), HeaderMap::new(), Json(request))
+            chat_completions(State(state), None, HeaderMap::new(), Json(request))
                 .await
                 .into_response()
         });
@@ -1679,6 +2510,8 @@ mod tests {
                 kind: EventKind::Finish {
                     request: handle,
                     reason: StopReason::Eos,
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
                 },
             })
             .expect("send finish");
@@ -1696,8 +2529,11 @@ mod tests {
                 role: "user".to_string(),
                 content: Content::Text("hello".to_string()),
                 name: None,
+                tool_calls: None,
+                tool_call_id: None,
             }],
             stream: Some(false),
+            stream_options: None,
             max_tokens: None,
             temperature: None,
             top_p: None,
@@ -1705,12 +2541,14 @@ mod tests {
             presence_penalty: None,
             stop: None,
             response_format: None,
+            tools: None,
+            tool_choice: None,
             enable_thinking: Some(true),
             thinking_budget_tokens: Some(9),
         };
 
         let route_task = tokio::spawn(async move {
-            chat_completions(State(state), HeaderMap::new(), Json(request))
+            chat_completions(State(state), None, HeaderMap::new(), Json(request))
                 .await
                 .into_response()
         });
@@ -1735,6 +2573,8 @@ mod tests {
                 kind: EventKind::Finish {
                     request: handle,
                     reason: StopReason::Eos,
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
                 },
             })
             .expect("send finish");
@@ -1752,8 +2592,11 @@ mod tests {
                 role: "user".to_string(),
                 content: Content::Text("hello".to_string()),
                 name: None,
+                tool_calls: None,
+                tool_call_id: None,
             }],
             stream: Some(false),
+            stream_options: None,
             max_tokens: None,
             temperature: None,
             top_p: None,
@@ -1761,12 +2604,14 @@ mod tests {
             presence_penalty: None,
             stop: None,
             response_format: None,
+            tools: None,
+            tool_choice: None,
             enable_thinking: Some(false),
             thinking_budget_tokens: None,
         };
 
         let route_task = tokio::spawn(async move {
-            chat_completions(State(state), HeaderMap::new(), Json(request))
+            chat_completions(State(state), None, HeaderMap::new(), Json(request))
                 .await
                 .into_response()
         });
@@ -1783,6 +2628,8 @@ mod tests {
                 kind: EventKind::Finish {
                     request: handle,
                     reason: StopReason::Eos,
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
                 },
             })
             .expect("send finish");
@@ -1800,8 +2647,11 @@ mod tests {
                 role: "user".to_string(),
                 content: Content::Text("hello".to_string()),
                 name: None,
+                tool_calls: None,
+                tool_call_id: None,
             }],
             stream: Some(false),
+            stream_options: None,
             max_tokens: None,
             temperature: None,
             top_p: None,
@@ -1809,12 +2659,14 @@ mod tests {
             presence_penalty: None,
             stop: None,
             response_format: None,
+            tools: None,
+            tool_choice: None,
             enable_thinking: Some(false),
             thinking_budget_tokens: None,
         };
 
         let route_task = tokio::spawn(async move {
-            chat_completions(State(state), HeaderMap::new(), Json(request))
+            chat_completions(State(state), None, HeaderMap::new(), Json(request))
                 .await
                 .into_response()
         });
@@ -1848,8 +2700,11 @@ mod tests {
                 role: "user".to_string(),
                 content: Content::Text("hello".to_string()),
                 name: None,
+                tool_calls: None,
+                tool_call_id: None,
             }],
             stream: Some(true),
+            stream_options: None,
             max_tokens: None,
             temperature: None,
             top_p: None,
@@ -1857,12 +2712,14 @@ mod tests {
             presence_penalty: None,
             stop: None,
             response_format: None,
+            tools: None,
+            tool_choice: None,
             enable_thinking: Some(false),
             thinking_budget_tokens: None,
         };
 
         let route_task = tokio::spawn(async move {
-            chat_completions(State(state), HeaderMap::new(), Json(request))
+            chat_completions(State(state), None, HeaderMap::new(), Json(request))
                 .await
                 .into_response()
         });
@@ -1898,8 +2755,11 @@ mod tests {
                 role: "user".to_string(),
                 content: Content::Text("hello".to_string()),
                 name: None,
+                tool_calls: None,
+                tool_call_id: None,
             }],
             stream: Some(false),
+            stream_options: None,
             max_tokens: None,
             temperature: None,
             top_p: None,
@@ -1907,11 +2767,13 @@ mod tests {
             presence_penalty: None,
             stop: None,
             response_format: None,
+            tools: None,
+            tool_choice: None,
             enable_thinking: Some(false),
             thinking_budget_tokens: None,
         };
 
-        let resp = chat_completions(State(state), HeaderMap::new(), Json(request))
+        let resp = chat_completions(State(state), None, HeaderMap::new(), Json(request))
             .await
             .into_response();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -1963,6 +2825,8 @@ mod tests {
             kind: EventKind::Finish {
                 request: handle2,
                 reason: StopReason::Eos,
+                prompt_tokens: 10,
+                completion_tokens: 5,
             },
         })
         .expect("send finish");
@@ -1981,6 +2845,8 @@ mod tests {
             kind: EventKind::Finish {
                 request: handle1,
                 reason: StopReason::Eos,
+                prompt_tokens: 10,
+                completion_tokens: 5,
             },
         })
         .expect("send finish");
@@ -2035,6 +2901,8 @@ mod tests {
             kind: EventKind::Finish {
                 request: handle,
                 reason: StopReason::Eos,
+                prompt_tokens: 10,
+                completion_tokens: 5,
             },
         })
         .expect("send finish");
@@ -2140,6 +3008,8 @@ mod tests {
             kind: EventKind::Finish {
                 request: handle,
                 reason: StopReason::Eos,
+                prompt_tokens: 10,
+                completion_tokens: 5,
             },
         })
         .expect("send finish");
@@ -2214,5 +3084,136 @@ mod tests {
 
         let m3 = crate::engine::request::ThinkingMarkers::for_model_arch("qwen2");
         assert_eq!(m3.close, "</think>");
+    }
+
+    #[test]
+    fn scope_session_id_isolates_tenants_by_key_id() {
+        let auth_a = crate::server::AuthenticatedKey {
+            id: "team-a".to_string(),
+            role: crate::core::config::server::ApiKeyRole::Inference,
+            max_concurrent_requests: None,
+        };
+        let auth_b = crate::server::AuthenticatedKey {
+            id: "team-b".to_string(),
+            role: crate::core::config::server::ApiKeyRole::Inference,
+            max_concurrent_requests: None,
+        };
+
+        let sid_a = scope_session_id(Some("sess-1".to_string()), Some(&auth_a));
+        let sid_b = scope_session_id(Some("sess-1".to_string()), Some(&auth_b));
+        assert_eq!(sid_a.as_deref(), Some("team-a::sess-1"));
+        assert_eq!(sid_b.as_deref(), Some("team-b::sess-1"));
+        assert_ne!(sid_a, sid_b);
+        assert_eq!(scope_session_id(Some("sess-1".to_string()), None).as_deref(), Some("sess-1"));
+    }
+
+    #[test]
+    fn per_key_concurrency_limit_returns_429_and_releases_on_drop() {
+        let mut state = (*make_test_state()).clone();
+        state.max_concurrent_per_key = Some(1);
+        let auth = crate::server::AuthenticatedKey {
+            id: "user-1".to_string(),
+            role: crate::core::config::server::ApiKeyRole::Inference,
+            max_concurrent_requests: None,
+        };
+
+        let guard1 = try_acquire_key_slot(&state, Some(&auth)).expect("first slot should succeed");
+        let err_resp = try_acquire_key_slot(&state, Some(&auth)).err().expect("second slot must be rate-limited");
+        assert_eq!(err_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(state.metrics.rate_limited_total.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        drop(guard1);
+        assert!(try_acquire_key_slot(&state, Some(&auth)).is_ok());
+    }
+
+    #[test]
+    fn disable_disk_cache_prevents_disk_path_and_save() {
+        let kv = crate::engine::kv_cache::KvCacheManager::with_disk_policy(true, true, None);
+        kv.register_session("team-a::sess-1".to_string(), Vec::new(), 0);
+        let sessions = kv.sessions.read();
+        assert!(sessions.get("team-a::sess-1").unwrap().disk_path.is_none());
+        drop(sessions);
+
+        let err = kv.save_ram_to_disk("team-a::sess-1", "/tmp/should-not-write.bin").expect_err("must reject");
+        assert!(err.to_string().contains("disabled by server policy"));
+    }
+
+    #[tokio::test]
+    async fn chat_completions_returns_real_usage_counts() {
+        let (state, mut engine_rx) = make_test_state_with_engine_rx();
+        let request = ChatCompletionRequest {
+            model: "test".to_string(),
+            messages: vec![ChatCompletionMessage {
+                role: "user".to_string(),
+                content: Content::Text("hello".to_string()),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            stream: Some(false),
+            stream_options: None,
+            max_tokens: None,
+            temperature: None,
+            top_p: None,
+            frequency_penalty: None,
+            presence_penalty: None,
+            stop: None,
+            response_format: None,
+            tools: None,
+            tool_choice: None,
+            enable_thinking: None,
+            thinking_budget_tokens: None,
+        };
+
+        let route_task = tokio::spawn(async move {
+            chat_completions(State(state), None, HeaderMap::new(), Json(request))
+                .await
+                .into_response()
+        });
+
+        let mut engine_req = engine_rx.recv().await.expect("engine request");
+        let response_tx = engine_req.response_tx.take().expect("response channel");
+        let handle = RequestHandle::new(engine_req.params.id.clone(), engine_req.cancel_flag.clone());
+        response_tx
+            .send(Event {
+                id: engine_req.params.id.clone(),
+                kind: EventKind::Text {
+                    text: "hi there".to_string(),
+                    request: handle.clone(),
+                },
+            })
+            .unwrap();
+        response_tx
+            .send(Event {
+                id: engine_req.params.id.clone(),
+                kind: EventKind::Finish {
+                    request: handle,
+                    reason: StopReason::Eos,
+                    prompt_tokens: 42,
+                    completion_tokens: 18,
+                },
+            })
+            .unwrap();
+
+        let resp = route_task.await.expect("task join");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&response_body_text(resp).await).unwrap();
+        assert_eq!(body["usage"]["prompt_tokens"], 42);
+        assert_eq!(body["usage"]["completion_tokens"], 18);
+        assert_eq!(body["usage"]["total_tokens"], 60);
+    }
+
+    #[tokio::test]
+    async fn list_models_includes_local_and_routed_models() {
+        let mut state = (*make_test_state()).clone();
+        state.model_routes = vec![crate::core::config::server::ModelRoute {
+            model: "qwen3-32b".to_string(),
+            upstream_url: "http://127.0.0.1:8081/v1".to_string(),
+            api_key: None,
+        }];
+        let Json(list) = list_models(State(Arc::new(state))).await;
+        assert_eq!(list.data.len(), 2);
+        assert_eq!(list.data[0].id, "test-config");
+        assert_eq!(list.data[1].id, "qwen3-32b");
     }
 }

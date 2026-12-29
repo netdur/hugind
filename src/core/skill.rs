@@ -62,12 +62,33 @@ fn parse_frontmatter(content: &str) -> Result<(SkillConfig, String)> {
 
 /// Resolve a skill name to its directory path.
 pub fn resolve_skill(name: &str) -> Result<PathBuf> {
-    let dir = paths::skills_dir().join(name);
-    if dir.exists() && dir.join("SKILL.md").exists() {
-        Ok(dir)
-    } else {
-        bail!("Skill '{}' not found in {}", name, paths::skills_dir().display())
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed == "."
+    {
+        bail!("Invalid skill name '{}'", name);
     }
+
+    let skills_root = paths::skills_dir();
+    let dir = skills_root.join(trimmed);
+    if !dir.exists() || !dir.join("SKILL.md").exists() {
+        bail!("Skill '{}' not found in {}", name, skills_root.display());
+    }
+
+    let canon_root = skills_root
+        .canonicalize()
+        .map_err(|e| anyhow!("Failed to resolve skills dir: {}", e))?;
+    let canon_dir = dir
+        .canonicalize()
+        .map_err(|e| anyhow!("Failed to resolve skill dir: {}", e))?;
+    if !canon_dir.starts_with(&canon_root) {
+        bail!("Skill '{}' escapes skills directory", name);
+    }
+
+    Ok(canon_dir)
 }
 
 /// Load all installed skills from ~/.hugind/skills/.
@@ -162,6 +183,14 @@ mod tests {
     fn parse_frontmatter_missing_end() {
         let content = "---\nname: test\n";
         assert!(parse_frontmatter(content).is_err());
+    }
+
+    #[test]
+    fn resolve_skill_rejects_path_traversal() {
+        assert!(resolve_skill("../etc").is_err());
+        assert!(resolve_skill("a/b").is_err());
+        assert!(resolve_skill("..\\secret").is_err());
+        assert!(resolve_skill("").is_err());
     }
 
     #[test]

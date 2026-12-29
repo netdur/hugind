@@ -187,17 +187,12 @@ impl<'a> LlmEngine<'a> {
         ThinkTagMarkers { open, close }
     }
 
-    /// Detect model architecture from GGUF metadata and return appropriate thinking markers.
+    /// Detect thinking markers from llama.cpp's chat parser with architecture fallback.
     fn detect_thinking_markers(model: &Model) -> ThinkingMarkers {
-        let arch = model
-            .get_metadata("general.architecture")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let markers = ThinkingMarkers::for_model_arch(&arch);
+        let markers = ThinkingMarkers::detect(model);
         eprintln!(
-            "[ThinkingMarkers] arch={:?} open={:?} close={:?}",
-            arch, markers.open, markers.close
+            "[ThinkingMarkers] open={:?} close={:?}",
+            markers.open, markers.close
         );
         markers
     }
@@ -583,6 +578,8 @@ impl<'a> LlmEngine<'a> {
                                 req.cancel_flag.clone(),
                             ),
                             reason: StopReason::Cancelled,
+                            prompt_tokens: req.prompt_tokens.len() as u32,
+                            completion_tokens: req.generated_tokens.len() as u32,
                         },
                     );
                     continue;
@@ -703,6 +700,8 @@ impl<'a> LlmEngine<'a> {
                                 req.cancel_flag.clone(),
                             ),
                             reason: StopReason::Cancelled,
+                            prompt_tokens: req.prompt_tokens.len() as u32,
+                            completion_tokens: req.generated_tokens.len() as u32,
                         },
                     );
                     continue;
@@ -883,7 +882,33 @@ impl<'a> LlmEngine<'a> {
                         }
                     }
                 }
-                return Err(e);
+                // Fail and evict all slots in this failed batch so the engine does not
+                // spin forever retrying the same broken batch and hanging HTTP clients.
+                let mut failed_seqs: std::collections::HashSet<i32> =
+                    slot_batch_idx.keys().copied().collect();
+                failed_seqs.extend(prefill_progress.keys().copied());
+                failed_seqs.extend(eval_tokens.keys().copied());
+                for seq_id in failed_seqs {
+                    if let Some(slot) = self.slots.remove(&seq_id) {
+                        self.ctx.kv_cache_seq_rm(seq_id, -1, -1);
+                        self.kv_manager.release_sequence(seq_id, None);
+                        if let Some(req) = self.requests.get_mut(&slot.request_id) {
+                            req.state = RequestState::Finished;
+                            Self::emit_event(
+                                &mut events,
+                                req,
+                                EventKind::Error {
+                                    message: format!("Decoding failed: {}", e),
+                                    request: RequestHandle::new(
+                                        slot.request_id.clone(),
+                                        req.cancel_flag.clone(),
+                                    ),
+                                },
+                            );
+                        }
+                    }
+                }
+                return Ok(events);
             }
         }
 
@@ -970,6 +995,8 @@ impl<'a> LlmEngine<'a> {
                                         req.cancel_flag.clone(),
                                     ),
                                     reason: StopReason::Eos,
+                                    prompt_tokens: req.prompt_tokens.len() as u32,
+                                    completion_tokens: req.generated_tokens.len() as u32,
                                 },
                             );
 
@@ -1176,6 +1203,8 @@ impl<'a> LlmEngine<'a> {
                     EventKind::Finish {
                         request: RequestHandle::new(req_id, req.cancel_flag.clone()),
                         reason,
+                        prompt_tokens: req.prompt_tokens.len() as u32,
+                        completion_tokens: req.generated_tokens.len() as u32,
                     },
                 );
             }
@@ -1619,10 +1648,11 @@ impl<'a> LlmEngine<'a> {
                 continue;
             }
 
-            let mut n_keep = req.params.n_keep;
-            if !req.multimodal_meta.is_empty() {
-                // Keep restored prefix + full multimodal prompt intact.
-                // This allows shifting on multimodal requests without slicing image placeholder spans.
+            let mut n_keep = req.params.n_keep.max(1);
+            if !req.multimodal_meta.is_empty()
+                && (slot.n_prompt_processed > 0 || req.state == RequestState::Processing)
+            {
+                // Keep restored prefix + full multimodal prompt intact during active generation.
                 let mm_keep_floor = req.pos_offset.saturating_add(req.prompt_tokens.len());
                 n_keep = n_keep.max(mm_keep_floor);
             }
@@ -1635,10 +1665,15 @@ impl<'a> LlmEngine<'a> {
                 continue;
             }
 
+            // If a Waiting request hasn't started prefill yet and its total tokens
+            // already exceed n_ctx, discard enough tokens in one shot to fit cleanly
+            // inside n_ctx (preserving BOS at index 0), and if the restored KV prefix
+            // is fully invalidated, clear the sequence KV/SWA state cleanly.
+            let needed_discard = total_tokens.saturating_sub(n_ctx.saturating_sub(64));
             let mut n_discard = if req.params.n_discard > 0 {
-                req.params.n_discard
+                req.params.n_discard.max(needed_discard)
             } else {
-                n_left / 2
+                (n_left / 2).max(needed_discard)
             };
             n_discard = n_discard.min(n_left);
             if n_discard == 0 {
@@ -1704,6 +1739,11 @@ impl<'a> LlmEngine<'a> {
                 continue;
             }
 
+            let full_kv_reset = req.state == RequestState::Waiting
+                && slot.n_prompt_processed == 0
+                && req.pos_offset > 0
+                && (n_keep + n_discard) >= req.pos_offset;
+
             unsafe {
                 let mem = llama_cpp::llama_get_memory(ctx.as_ptr());
                 if mem.is_null() {
@@ -1722,38 +1762,117 @@ impl<'a> LlmEngine<'a> {
                     continue;
                 }
 
-                let ok = llama_cpp::llama_memory_seq_rm(
-                    mem,
-                    seq_id,
-                    n_keep as i32,
-                    (n_keep + n_discard) as i32,
-                );
-                if !ok {
-                    events.push(Event {
-                        id: Uuid::new_v4().to_string(),
-                        kind: EventKind::Error {
-                            message: "Context shift failed: seq_rm".to_string(),
-                            request: RequestHandle::new(
-                                slot.request_id.clone(),
-                                req.cancel_flag.clone(),
-                            ),
-                        },
-                    });
-                    finished.push(seq_id);
-                    continue;
-                }
+                if full_kv_reset {
+                    // Restored KV prefix is completely discarded; wipe sequence KV/SWA
+                    // state cleanly so fresh prefill starts from pos 0 with no stale cells.
+                    llama_cpp::llama_memory_seq_rm(mem, seq_id, -1, -1);
+                } else {
+                    let ok = llama_cpp::llama_memory_seq_rm(
+                        mem,
+                        seq_id,
+                        n_keep as i32,
+                        (n_keep + n_discard) as i32,
+                    );
+                    if !ok {
+                        eprintln!(
+                            "[Shift] seq_rm failed request={} seq={} n_keep={} n_discard={} total_tokens={}",
+                            slot.request_id, seq_id, n_keep, n_discard, total_tokens
+                        );
+                        Self::emit_event(
+                            events,
+                            req,
+                            EventKind::Error {
+                                message: "Context shift failed: seq_rm".to_string(),
+                                request: RequestHandle::new(
+                                    slot.request_id.clone(),
+                                    req.cancel_flag.clone(),
+                                ),
+                            },
+                        );
+                        finished.push(seq_id);
+                        continue;
+                    }
 
-                llama_cpp::llama_memory_seq_add(
-                    mem,
-                    seq_id,
-                    (n_keep + n_discard) as i32,
-                    total_tokens as i32,
-                    -(n_discard as i32),
-                );
+                    llama_cpp::llama_memory_seq_add(
+                        mem,
+                        seq_id,
+                        (n_keep + n_discard) as i32,
+                        total_tokens as i32,
+                        -(n_discard as i32),
+                    );
+                }
             }
 
             let start = n_keep;
             let end = n_keep + n_discard;
+
+            if full_kv_reset {
+                // Total tokens to drop from the front (across restored prefix + prompt) is
+                // `n_discard` (NOT `n_keep + n_discard`), preserving the newest ~`n_ctx - 64` tokens.
+                let mut drop_from_prompt = n_discard
+                    .saturating_sub(req.pos_offset)
+                    .min(req.prompt_tokens.len());
+
+                // Never slice through the middle of a multimodal chunk span.
+                if !req.multimodal_meta.is_empty() {
+                    for meta in &req.multimodal_meta {
+                        let span_end = meta.start.saturating_add(meta.n_tokens);
+                        if meta.start < drop_from_prompt && drop_from_prompt < span_end {
+                            drop_from_prompt = span_end.min(req.prompt_tokens.len());
+                        }
+                    }
+                }
+
+                let mut bos_inserted = 0usize;
+                if let Some(sid) = &req.params.session_id {
+                    let mut sessions = self.kv_manager.sessions.write();
+                    if let Some(s) = sessions.get_mut(sid) {
+                        let bos = s.tokens.first().copied();
+                        s.tokens.clear();
+                        s.kv_head = 0;
+                        req.prompt_tokens.drain(0..drop_from_prompt);
+                        if let Some(bos_tok) = bos {
+                            if req.prompt_tokens.first().copied() != Some(bos_tok) {
+                                req.prompt_tokens.insert(0, bos_tok);
+                                bos_inserted = 1;
+                            }
+                        }
+                    }
+                } else {
+                    req.prompt_tokens.drain(0..drop_from_prompt);
+                }
+
+                // Rebase surviving multimodal chunk positions after draining `drop_from_prompt`
+                // and optionally prepending BOS.
+                if !req.multimodal_meta.is_empty() || !req.multimodal_chunks.is_empty() {
+                    let mut new_meta = Vec::with_capacity(req.multimodal_meta.len());
+                    for mut meta in req.multimodal_meta.drain(..) {
+                        if meta.start >= drop_from_prompt {
+                            meta.start = meta.start - drop_from_prompt + bos_inserted;
+                            new_meta.push(meta);
+                        }
+                    }
+                    req.multimodal_meta = new_meta;
+
+                    let old_chunks = std::mem::take(&mut req.multimodal_chunks);
+                    for (idx, chunk) in old_chunks {
+                        if idx >= drop_from_prompt {
+                            req.multimodal_chunks
+                                .insert(idx - drop_from_prompt + bos_inserted, chunk);
+                        }
+                    }
+                    req.pending_mm_start = req.pending_mm_start.and_then(|s| {
+                        if s >= drop_from_prompt {
+                            Some(s - drop_from_prompt + bos_inserted)
+                        } else {
+                            None
+                        }
+                    });
+                }
+
+                req.pos_offset = 0;
+                continue;
+            }
 
             if let Some(sid) = &req.params.session_id {
                 let mut sessions = self.kv_manager.sessions.write();
@@ -1966,7 +2085,10 @@ impl<'a> LlmEngine<'a> {
             kind,
         };
         if let Some(tx) = &req.response_tx {
-            let _ = tx.send(event.clone());
+            if tx.send(event.clone()).is_err() {
+                req.cancel_flag
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         }
         events.push(event);
     }

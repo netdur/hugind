@@ -41,30 +41,40 @@ impl Net {
                 .map_err(|e| rquickjs::Error::new_loading_message("Network Error", e))?;
 
             let host = current.host_str().unwrap_or("");
+            let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
             let port = current.port_or_known_default().unwrap_or(80);
 
             ensure_host_allowed(host, &self.permission)
                 .map_err(|e| rquickjs::Error::new_loading_message("Network Error", e))?;
 
+            let mut pinned_addrs: Option<Vec<std::net::SocketAddr>> = None;
+
             if self.permission.block_private_networks {
-                let ips: Vec<std::net::IpAddr> = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-                    vec![ip]
-                } else {
-                    let addr_str = format!("{}:{}", host, port);
-                    tokio::net::lookup_host(&addr_str)
-                        .await
-                        .map_err(|e| {
-                            rquickjs::Error::new_loading_message(
-                                "Network Error",
-                                format!("DNS resolution failed for {}: {}", host, e),
-                            )
-                        })?
-                        .map(|sa| sa.ip())
-                        .collect()
-                };
+                let (ips, addrs): (Vec<std::net::IpAddr>, Vec<std::net::SocketAddr>) =
+                    if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>() {
+                        (vec![ip], vec![std::net::SocketAddr::new(ip, port)])
+                    } else {
+                        let addr_str = format!("{}:{}", host_unbracketed, port);
+                        let resolved: Vec<std::net::SocketAddr> =
+                            tokio::net::lookup_host(&addr_str)
+                                .await
+                                .map_err(|e| {
+                                    rquickjs::Error::new_loading_message(
+                                        "Network Error",
+                                        format!("DNS resolution failed for {}: {}", host, e),
+                                    )
+                                })?
+                                .collect();
+                        let ips = resolved.iter().map(|sa| sa.ip()).collect();
+                        (ips, resolved)
+                    };
 
                 ensure_public_network_access(&self.permission, &ips)
                     .map_err(|e| rquickjs::Error::new_loading_message("Network Error", e))?;
+
+                if host_unbracketed.parse::<std::net::IpAddr>().is_err() && !addrs.is_empty() {
+                    pinned_addrs = Some(addrs);
+                }
             }
 
             let timeout_duration = self
@@ -81,15 +91,40 @@ impl Net {
                 .and_then(parse_memory_string)
                 .unwrap_or(10 * 1024 * 1024);
 
-            let res = self
-                .client
-                .get(current.clone())
-                .timeout(timeout_duration)
-                .send()
-                .await
-                .map_err(|e| {
-                    rquickjs::Error::new_loading_message("Network Request Failed", e.to_string())
-                })?;
+            // Pin validated DNS results to prevent DNS rebinding (TOCTOU SSRF).
+            let res = if let Some(addrs) = pinned_addrs {
+                let pinned_client = reqwest::Client::builder()
+                    .user_agent("Hugind/0.1 (http://github.com/netdur/hugind)")
+                    .redirect(reqwest::redirect::Policy::none())
+                    .resolve_to_addrs(host_unbracketed, &addrs)
+                    .build()
+                    .map_err(|e| {
+                        rquickjs::Error::new_loading_message("Client Build Error", e.to_string())
+                    })?;
+                pinned_client
+                    .get(current.clone())
+                    .timeout(timeout_duration)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        rquickjs::Error::new_loading_message(
+                            "Network Request Failed",
+                            e.to_string(),
+                        )
+                    })?
+            } else {
+                self.client
+                    .get(current.clone())
+                    .timeout(timeout_duration)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        rquickjs::Error::new_loading_message(
+                            "Network Request Failed",
+                            e.to_string(),
+                        )
+                    })?
+            };
 
             if res.status().is_redirection() {
                 let location = res

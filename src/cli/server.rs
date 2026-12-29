@@ -9,7 +9,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use crate::core::config::server::{
-    AttentionType, CacheType, FlashAttnType, PoolingType, RopeScalingType, SamplerParams, SplitMode,
+    AttentionType, CacheType, FlashAttnType, LazyMode, LoadMode, PoolingType, RopeScalingType,
+    SamplerParams, SplitMode,
 };
 use crate::engine::{EngineStats, LlmEngine, request::Request, types::EventKind};
 use crate::llm::{
@@ -45,6 +46,8 @@ pub async fn run_start(_config: String, _port: Option<u16>) -> Result<()> {
         Some(cfg.model_params.tensor_split.clone())
     };
     mparams.vocab_only = cfg.model_params.vocab_only;
+    mparams.load_mode = cfg.model_params.load_mode.map(map_load_mode);
+    mparams.lazy_mode = map_lazy_mode(cfg.model_params.lazy_mode);
     mparams.use_mmap = cfg.model_params.use_mmap;
     mparams.use_direct_io = cfg.model_params.use_direct_io;
     mparams.use_mlock = cfg.model_params.use_mlock;
@@ -100,6 +103,11 @@ pub async fn run_start(_config: String, _port: Option<u16>) -> Result<()> {
     cparams.op_offload = cfg.context_params.op_offload;
     cparams.swa_full = cfg.context_params.swa_full;
     cparams.kv_unified = cfg.context_params.kv_unified;
+    cparams.moe_cache_size = cfg
+        .context_params
+        .moe_cache_mib
+        .saturating_mul(1024 * 1024);
+    cparams.moe_cache_cpu_share = cfg.context_params.moe_cache_cpu_share;
     if cfg.embeddings_enabled {
         cparams.pooling_type = map_pooling_type(PoolingType::Mean);
         cparams.n_ubatch = cparams.n_batch;
@@ -116,8 +124,10 @@ pub async fn run_start(_config: String, _port: Option<u16>) -> Result<()> {
     };
 
     let (engine_tx, engine_rx) = mpsc::channel::<Request>(32);
-    let kv_manager = Arc::new(crate::engine::kv_cache::KvCacheManager::new(
+    let kv_manager = Arc::new(crate::engine::kv_cache::KvCacheManager::with_disk_policy(
         cfg.unified_memory_mode,
+        cfg.disable_disk_cache,
+        cfg.disk_cache_ttl_secs.map(Duration::from_secs),
     ));
     let engine_stats = Arc::new(RwLock::new(EngineStats::default()));
 
@@ -125,6 +135,8 @@ pub async fn run_start(_config: String, _port: Option<u16>) -> Result<()> {
     let mmproj = cfg.mmproj_path.clone();
     let server_kv_manager = kv_manager.clone();
     let server_engine_stats = engine_stats.clone();
+    let engine_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let thread_engine_ready = engine_ready.clone();
     std::thread::spawn(move || {
         println!("Engine thread started");
 
@@ -150,6 +162,7 @@ pub async fn run_start(_config: String, _port: Option<u16>) -> Result<()> {
             }
         };
 
+        thread_engine_ready.store(true, std::sync::atomic::Ordering::SeqCst);
         println!("Engine initialized, entering loop");
         loop {
             match engine.pull() {
@@ -173,14 +186,7 @@ pub async fn run_start(_config: String, _port: Option<u16>) -> Result<()> {
         }
     });
 
-    let thinking_markers = {
-        let arch = model
-            .get_metadata("general.architecture")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        crate::engine::request::ThinkingMarkers::for_model_arch(&arch)
-    };
+    let thinking_markers = crate::engine::request::ThinkingMarkers::detect(&model);
 
     println!("Starting Server on {}:{}", cfg.host, cfg.port);
     server::run_server(
@@ -190,6 +196,7 @@ pub async fn run_start(_config: String, _port: Option<u16>) -> Result<()> {
         model.clone(),
         model_name,
         config_name,
+        Some(path.clone()),
         cfg.embeddings_enabled,
         cfg.enable_thinking_default,
         cfg.thinking_budget_tokens,
@@ -198,6 +205,13 @@ pub async fn run_start(_config: String, _port: Option<u16>) -> Result<()> {
         cfg.host.clone(),
         cfg.port,
         cfg.api_key.clone(),
+        cfg.api_keys.clone(),
+        cfg.cors_allowed_origins.clone(),
+        cfg.request_timeout_secs.map(Duration::from_secs),
+        cfg.audit_log_path.clone(),
+        cfg.max_concurrent_per_key,
+        cfg.model_routes.clone(),
+        engine_ready,
         thinking_markers,
     )
     .await;
@@ -321,16 +335,36 @@ fn map_flash_attn_type(value: FlashAttnType) -> llama_cpp::llama_flash_attn_type
     }) as llama_cpp::llama_flash_attn_type
 }
 
+fn map_load_mode(value: LoadMode) -> llama_cpp::llama_load_mode {
+    match value {
+        LoadMode::Auto => llama_cpp::llama_load_mode_LLAMA_LOAD_MODE_AUTO,
+        LoadMode::None => llama_cpp::llama_load_mode_LLAMA_LOAD_MODE_NONE,
+        LoadMode::Mmap => llama_cpp::llama_load_mode_LLAMA_LOAD_MODE_MMAP,
+        LoadMode::Mlock => llama_cpp::llama_load_mode_LLAMA_LOAD_MODE_MLOCK,
+        LoadMode::MmapMlock => llama_cpp::llama_load_mode_LLAMA_LOAD_MODE_MMAP_MLOCK,
+        LoadMode::DirectIo => llama_cpp::llama_load_mode_LLAMA_LOAD_MODE_DIRECT_IO,
+    }
+}
+
+fn map_lazy_mode(value: LazyMode) -> llama_cpp::llama_lazy_mode {
+    match value {
+        LazyMode::Off => llama_cpp::llama_lazy_mode_LLAMA_LAZY_MODE_OFF,
+        LazyMode::Auto => llama_cpp::llama_lazy_mode_LLAMA_LAZY_MODE_AUTO,
+        LazyMode::On => llama_cpp::llama_lazy_mode_LLAMA_LAZY_MODE_ON,
+    }
+}
+
 fn map_cache_type(value: CacheType) -> llama_cpp::ggml_type {
-    (match value {
-        CacheType::F32 => 0,
-        CacheType::F16 => 1,
-        CacheType::Q4_0 => 2,
-        CacheType::Q4_1 => 3,
-        CacheType::Q5_0 => 6,
-        CacheType::Q5_1 => 7,
-        CacheType::Q8_0 => 8,
-    }) as llama_cpp::ggml_type
+    match value {
+        CacheType::F32 => llama_cpp::ggml_type_GGML_TYPE_F32,
+        CacheType::F16 => llama_cpp::ggml_type_GGML_TYPE_F16,
+        CacheType::F8E4m3 => llama_cpp::ggml_type_GGML_TYPE_F8_E4M3,
+        CacheType::Q4_0 => llama_cpp::ggml_type_GGML_TYPE_Q4_0,
+        CacheType::Q4_1 => llama_cpp::ggml_type_GGML_TYPE_Q4_1,
+        CacheType::Q5_0 => llama_cpp::ggml_type_GGML_TYPE_Q5_0,
+        CacheType::Q5_1 => llama_cpp::ggml_type_GGML_TYPE_Q5_1,
+        CacheType::Q8_0 => llama_cpp::ggml_type_GGML_TYPE_Q8_0,
+    }
 }
 
 fn map_sampling_config(value: &SamplerParams) -> SamplingConfig {

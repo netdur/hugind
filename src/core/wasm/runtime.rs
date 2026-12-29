@@ -188,50 +188,72 @@ impl WasmRuntime {
         if enable_wasi_mounts {
             if let Some(wasm_opts) = &self.config.wasm {
                 if let Some(mounts) = &wasm_opts.mounts {
-                    let allow_outside_agent_root = self
-                        .config
-                        .permissions
-                        .as_ref()
-                        .and_then(|p| p.filesystem.as_ref())
-                        .map(|p| p.allow_outside_agent_root)
-                        .unwrap_or(false);
+                    if !mounts.is_empty() {
+                        let fs_perm = self
+                            .config
+                            .permissions
+                            .as_ref()
+                            .and_then(|p| p.filesystem.as_ref());
 
-                    for mount in mounts {
-                        let host_path =
-                            Path::new(&mount.host).canonicalize().with_context(|| {
-                                format!("failed to canonicalize host path: {}", mount.host)
-                            })?;
-
-                        let guest_path = Path::new(&mount.guest);
-                        if !guest_path.is_absolute() {
-                            bail!("mount guest path must be absolute: {}", mount.guest);
-                        }
-                        if guest_path
-                            .components()
-                            .any(|c| matches!(c, std::path::Component::ParentDir))
-                        {
-                            bail!("mount guest path must not contain '..': {}", mount.guest);
-                        }
-
-                        if !allow_outside_agent_root && !host_path.starts_with(&self.agent_root) {
+                        let fs_allowed = fs_perm.map(|p| p.allow).unwrap_or(false);
+                        if !fs_allowed {
                             bail!(
-                                "mount '{}' is outside agent root; set permissions.filesystem.allow_outside_agent_root=true to allow",
-                                host_path.display()
+                                "WASI mounts declared but permissions.filesystem.allow is false"
                             );
                         }
 
-                        let dir =
-                            CapDir::open_ambient_dir(&host_path, cap_std::ambient_authority())
-                                .with_context(|| {
-                                    format!("failed to open host dir: {:?}", host_path)
+                        let fs_perm = fs_perm.unwrap();
+                        let allow_outside_agent_root = fs_perm.allow_outside_agent_root;
+
+                        let mut dir_perms = DirPerms::empty();
+                        if fs_perm.read {
+                            dir_perms |= DirPerms::READ;
+                        }
+                        if fs_perm.write || fs_perm.create || fs_perm.delete {
+                            dir_perms |= DirPerms::MUTATE;
+                        }
+
+                        let mut file_perms = FilePerms::empty();
+                        if fs_perm.read {
+                            file_perms |= FilePerms::READ;
+                        }
+                        if fs_perm.write || fs_perm.create {
+                            file_perms |= FilePerms::WRITE;
+                        }
+
+                        for mount in mounts {
+                            let host_path =
+                                Path::new(&mount.host).canonicalize().with_context(|| {
+                                    format!("failed to canonicalize host path: {}", mount.host)
                                 })?;
 
-                        wasi_builder.preopened_dir(
-                            dir,
-                            DirPerms::all(),
-                            FilePerms::all(),
-                            &mount.guest,
-                        );
+                            let guest_path = Path::new(&mount.guest);
+                            if !guest_path.is_absolute() {
+                                bail!("mount guest path must be absolute: {}", mount.guest);
+                            }
+                            if guest_path
+                                .components()
+                                .any(|c| matches!(c, std::path::Component::ParentDir))
+                            {
+                                bail!("mount guest path must not contain '..': {}", mount.guest);
+                            }
+
+                            if !allow_outside_agent_root && !host_path.starts_with(&self.agent_root)
+                            {
+                                bail!(
+                                    "mount '{}' is outside agent root; set permissions.filesystem.allow_outside_agent_root=true to allow",
+                                    host_path.display()
+                                );
+                            }
+
+                            let dir =
+                                CapDir::open_ambient_dir(&host_path, cap_std::ambient_authority())
+                                    .with_context(|| {
+                                        format!("failed to open host dir: {:?}", host_path)
+                                    })?;
+
+                            wasi_builder.preopened_dir(dir, dir_perms, file_perms, &mount.guest);
+                        }
                     }
                 }
             }

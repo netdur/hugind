@@ -243,14 +243,37 @@ fn js_to_json<'js>(
     ctx: &rquickjs::Ctx<'js>,
     value: rquickjs::Value<'js>,
 ) -> rquickjs::Result<serde_json::Value> {
+    js_to_json_inner(ctx, value, 0)
+}
+
+fn js_to_json_inner<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    value: rquickjs::Value<'js>,
+    depth: usize,
+) -> rquickjs::Result<serde_json::Value> {
+    const MAX_DEPTH: usize = 64;
+    if depth > MAX_DEPTH {
+        return Err(Error::new_loading_message(
+            "Serialization Error",
+            "maximum JSON nesting depth exceeded (possible circular reference)",
+        ));
+    }
+
     if value.is_null() || value.is_undefined() {
         Ok(serde_json::Value::Null)
     } else if value.is_bool() {
         Ok(serde_json::Value::Bool(value.as_bool().unwrap()))
     } else if value.is_number() {
-        Ok(serde_json::Value::Number(
-            serde_json::Number::from_f64(value.as_number().unwrap()).unwrap(),
-        ))
+        let n = value.as_number().unwrap();
+        if !n.is_finite() {
+            return Ok(serde_json::Value::Null);
+        }
+        if n.fract() == 0.0 && n >= (i64::MIN as f64) && n <= (i64::MAX as f64) {
+            return Ok(serde_json::Value::Number(serde_json::Number::from(n as i64)));
+        }
+        Ok(serde_json::Number::from_f64(n)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null))
     } else if value.is_string() {
         let s: rquickjs::String = value.into_string().unwrap();
         Ok(serde_json::Value::String(s.to_string()?))
@@ -258,7 +281,7 @@ fn js_to_json<'js>(
         let arr = value.into_array().unwrap();
         let mut out = Vec::new();
         for i in 0..arr.len() {
-            out.push(js_to_json(ctx, arr.get(i)?)?);
+            out.push(js_to_json_inner(ctx, arr.get(i)?, depth + 1)?);
         }
         Ok(serde_json::Value::Array(out))
     } else if value.is_object() {
@@ -269,7 +292,7 @@ fn js_to_json<'js>(
             let key = key?;
             let k_str = key.to_string()?;
             let v = obj.get(&k_str)?;
-            out.insert(k_str, js_to_json(ctx, v)?);
+            out.insert(k_str, js_to_json_inner(ctx, v, depth + 1)?);
         }
         Ok(serde_json::Value::Object(out))
     } else {

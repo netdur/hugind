@@ -20,7 +20,7 @@ impl Model {
         let c_path = CString::new(path)?;
         let c_params = params.to_c_params();
 
-        let ptr = unsafe { llama_cpp::llama_load_model_from_file(c_path.as_ptr(), c_params) };
+        let ptr = unsafe { llama_cpp::llama_model_load_from_file(c_path.as_ptr(), c_params) };
 
         let non_null =
             ffi_guard::ensure_non_null(ptr, &format!("Failed to load model from {}", path))?;
@@ -134,7 +134,7 @@ impl Drop for Model {
         }
 
         unsafe {
-            llama_cpp::llama_free_model(self.ptr.as_ptr());
+            llama_cpp::llama_model_free(self.ptr.as_ptr());
         }
     }
 }

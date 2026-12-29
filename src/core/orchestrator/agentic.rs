@@ -182,6 +182,29 @@ fn try_parse_call_colon_format(inner: &str) -> Option<ParsedToolCall> {
         })
         .unwrap_or(JsonValue::Object(Default::default()));
 
+    // Gemma 4 sometimes wraps a prompt-instructed tool call inside its native
+    // syntax as `call:tool_call{"name":"write_file","args":{...}}` or
+    // `call:tool_call{"tool_name":"write_file","arg":{...}}`.
+    if name == "tool_call" || name == "function_call" {
+        let inner_name = args
+            .get("name")
+            .or_else(|| args.get("tool_name"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        if let Some(inner_name) = inner_name {
+            let inner_args = args
+                .get("args")
+                .or_else(|| args.get("arguments"))
+                .or_else(|| args.get("arg"))
+                .cloned()
+                .unwrap_or_else(|| JsonValue::Object(Default::default()));
+            return Some(ParsedToolCall {
+                name: inner_name.to_string(),
+                args: inner_args,
+            });
+        }
+    }
+
     Some(ParsedToolCall { name, args })
 }
 
@@ -300,21 +323,27 @@ pub fn strip_thinking(text: &str) -> String {
 
 /// Extract the non-tool-call text from a response (the "thinking" or final answer).
 pub fn strip_tool_calls(text: &str) -> String {
+    const TOOL_CALL_TAG_PAIRS: &[(&str, &str)] = &[
+        ("<tool_call>", "</tool_call>"),
+        ("<|tool_call>", "<tool_call|>"),
+        ("<|tool_call|>", "<|/tool_call|>"),
+    ];
+
     let mut result = text.to_string();
-    loop {
-        let start_tag = "<tool_call>";
-        let end_tag = "</tool_call>";
-        if let Some(start) = result.find(start_tag) {
-            if let Some(end) = result[start..].find(end_tag) {
-                result = format!(
-                    "{}{}",
-                    &result[..start],
-                    &result[start + end + end_tag.len()..]
-                );
-                continue;
+    for &(start_tag, end_tag) in TOOL_CALL_TAG_PAIRS {
+        loop {
+            if let Some(start) = result.find(start_tag) {
+                if let Some(end) = result[start..].find(end_tag) {
+                    result = format!(
+                        "{}{}",
+                        &result[..start],
+                        &result[start + end + end_tag.len()..]
+                    );
+                    continue;
+                }
             }
+            break;
         }
-        break;
     }
     result.trim().to_string()
 }
@@ -360,6 +389,13 @@ mod tests {
     }
 
     #[test]
+    fn strip_tool_calls_handles_gemma_tags() {
+        let text = r#"Checking now. <|tool_call>call:run{command: "ls"}<tool_call|> Done."#;
+        let stripped = strip_tool_calls(text);
+        assert_eq!(stripped, "Checking now.  Done.");
+    }
+
+    #[test]
     fn strip_tool_calls_preserves_text() {
         let text = r#"I'll check.
 <tool_call>{"name": "read_file", "args": {"path": "x"}}</tool_call>
@@ -381,6 +417,16 @@ Done."#;
         let prompt = reg.tools_prompt();
         assert!(prompt.contains("read_file(path)"));
         assert!(prompt.contains("<tool_call>"));
+    }
+
+    #[test]
+    fn parse_gemma_nested_call_tool_call_unwraps() {
+        let text = r#"<|tool_call>call:tool_call{"name":"write_file","args":{"path":"hello.txt","content":"hi"}}<tool_call|>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "write_file");
+        assert_eq!(calls[0].args["path"], "hello.txt");
+        assert_eq!(calls[0].args["content"], "hi");
     }
 
     #[test]

@@ -6,13 +6,19 @@ This document describes the HTTP API served by the Hugind server implementation 
 
 The server listens on configured `host:port`. API routes are under `/v1`.
 
-## Authentication
+## Authentication & Access Control
 
-If an API key is configured, all endpoints require:
+If `server.api_key` or `server.api_keys` is configured, all protected endpoints require:
 
 ```http
 Authorization: Bearer <api_key>
 ```
+
+* **`inference` role**: `/v1/chat/completions`, `/v1/embeddings`, `/v1/models`
+* **`admin` role**: all `inference` endpoints plus `/v1/monitor`, `/v1/state/*`, `/metrics`
+* **Unauthenticated probes**: `/healthz` and `/readyz` always bypass authentication.
+* **Per-key concurrency limits**: when `server.max_concurrent_per_key` or `api_keys[*].max_concurrent_requests` is exceeded, the server returns `429 Too Many Requests` (`rate_limit_exceeded`).
+* **Tenant session isolation**: when authenticated, `X-Session-ID` and `X-Parent-ID` are automatically namespaced as `{key_id}::{session_id}` so keys cannot access or overwrite each other's KV cache sessions.
 
 If no API key is configured, requests are unauthenticated.
 
@@ -27,6 +33,9 @@ Request body fields currently handled:
 - `model` (string): echoed back in responses.
 - `messages` (array, required, non-empty).
 - `stream` (bool, optional): defaults to `false`.
+- `stream_options` (object, optional): `{ "include_usage": true }` emits a final SSE chunk containing token `usage` before `[DONE]`.
+- `tools` (array, optional): OpenAI-format function tool definitions (`{ "type": "function", "function": { "name", "description", "parameters" } }`). Parsed tool calls are returned in `message.tool_calls` (or streaming `delta.tool_calls`) with `finish_reason: "tool_calls"`.
+- `tool_choice` (optional): `"none"` disables tool calling for the request.
 - `max_tokens` (u32, optional): defaults to `1024`.
 - `temperature` (f32, optional): defaults to `0.8`.
 - `top_p` (f32, optional): defaults to `0.9`.
@@ -51,6 +60,7 @@ Accepted but currently ignored:
 - multimodal array with parts:
   - `{ "type": "text", "text": "..." }`
   - `{ "type": "image_url", "image_url": { "url": "..." } }`
+  - `{ "type": "input_audio", "input_audio": { "data": "<base64>", "format": "wav" } }` (for models with an audio encoder in `mmproj`, e.g. Gemma 4)
 
 Image URL constraints:
 
@@ -69,11 +79,11 @@ Optional headers for session control:
 Streaming behavior (`stream: true`):
 
 - Response type: `text/event-stream`.
-- Emits `data: <json chunk>` events.
-- Emits a final chunk containing `finish_reason`, then `data: [DONE]`.
+- Emits `data: <json chunk>` events (including `delta.tool_calls` when `tools` are invoked).
+- Emits a final chunk containing `finish_reason` (and a usage chunk if `stream_options.include_usage` is `true`), then `data: [DONE]`.
 - Engine failures are emitted as SSE `event: error`.
 
-Non-stream response is a single `chat.completion` JSON payload (`usage` is currently `null`).
+Non-stream response is a single `chat.completion` JSON payload including `usage: { prompt_tokens, completion_tokens, total_tokens }` and optional `message.tool_calls`.
 
 ### `GET /v1/models`
 

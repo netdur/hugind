@@ -25,16 +25,50 @@ The base template is in `src/resources/config.yml`.
 
 1. `host` (default `0.0.0.0`)
 2. `port` (default `8080`)
-3. `api_key` (optional bearer token)
-4. `max_slots` (defaults to `context.seq_max`)
-5. `system_prompt` (default `"You are a helpful assistant."`)
-6. `system_prompt_file` (optional path; errors if unreadable)
-7. `embeddings` (boolish; default `false`)
-8. `session_home` (optional path; defaults to `~/.hugind/sessions`)
-9. `unified_memory_mode` (boolish; default `false`)
-10. `verbose` (boolish; default `false`)
-11. `enable_thinking_default` (boolish; default `false`)
-12. `thinking_budget_tokens` (optional u32; null = no cap)
+3. `api_key` (optional legacy single bearer token; treated as `admin`)
+4. `api_keys` (optional list of named keys with RBAC and concurrency overrides):
+   - `id` (string, required): key identifier used in audit logs and session namespacing
+   - `key` (string, required): bearer token value (compared in constant time)
+   - `role` (`inference` | `admin`, default `inference`): `inference` keys access `/v1/chat/completions`, `/v1/embeddings`, `/v1/models`; `admin` keys also access `/v1/monitor`, `/v1/state/*`, `/metrics`
+   - `max_concurrent_requests` (optional usize): per-key concurrency override
+5. `cors_allowed_origins` (optional list of strings; default `[]` = no permissive wildcard, `["*"]` = permissive, or explicit origins)
+6. `request_timeout_secs` (optional u64; returns `504 Gateway Timeout` when exceeded)
+7. `audit_log_path` (optional path; writes JSONL audit records without prompt/response bodies)
+8. `max_concurrent_per_key` (optional usize; default concurrent request limit per API key, returning `429 Too Many Requests` when exceeded)
+9. `disable_disk_cache` (boolish; default `false`; when `true`, prevents any KV cache state from being written to disk)
+10. `disk_cache_ttl_secs` (optional u64; expires and deletes stale disk KV cache files older than TTL)
+11. `max_slots` (defaults to `context.seq_max`)
+12. `system_prompt` (default `"You are a helpful assistant."`)
+13. `system_prompt_file` (optional path; errors if unreadable)
+14. `embeddings` (boolish; default `false`)
+15. `session_home` (optional path; defaults to `~/.hugind/sessions`)
+16. `unified_memory_mode` (boolish; default `false`)
+17. `verbose` (boolish; default `false`)
+18. `enable_thinking_default` (boolish; default `false`)
+19. `thinking_budget_tokens` (optional u32; null = no cap)
+
+### Enterprise `server` Example
+
+```yaml
+server:
+  host: "0.0.0.0"
+  port: 8080
+  disable_disk_cache: true
+  disk_cache_ttl_secs: 3600
+  max_concurrent_per_key: 2
+  request_timeout_secs: 180
+  audit_log_path: "/var/log/hugind/audit.jsonl"
+  cors_allowed_origins:
+    - "https://internal.company.com"
+  api_keys:
+    - id: "eng-alice"
+      key: "sk-..."
+      role: "inference"
+      max_concurrent_requests: 4
+    - id: "ops-admin"
+      key: "sk-..."
+      role: "admin"
+```
 
 ## `model` Section
 

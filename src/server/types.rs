@@ -5,6 +5,8 @@ pub struct ChatCompletionRequest {
     pub model: String,
     pub messages: Vec<ChatCompletionMessage>,
     pub stream: Option<bool>,
+    #[serde(default)]
+    pub stream_options: Option<StreamOptions>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
@@ -12,10 +14,59 @@ pub struct ChatCompletionRequest {
     pub presence_penalty: Option<f32>,
     pub stop: Option<Stop>,
     pub response_format: Option<ResponseFormat>,
+    pub tools: Option<Vec<ToolDefinition>>,
+    pub tool_choice: Option<serde_json::Value>,
     #[serde(alias = "thinking")]
     pub enable_thinking: Option<bool>,
     #[serde(alias = "thinking_budget")]
     pub thinking_budget_tokens: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct ToolDefinition {
+    #[serde(rename = "type")]
+    pub tool_type: String,
+    pub function: FunctionDefinition,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct FunctionDefinition {
+    pub name: String,
+    pub description: Option<String>,
+    pub parameters: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub call_type: String,
+    pub function: ToolCallFunction,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct ToolCallFunction {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct ToolCallDelta {
+    pub index: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub call_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<ToolCallFunctionDelta>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct ToolCallFunctionDelta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -28,8 +79,27 @@ pub enum Stop {
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ChatCompletionMessage {
     pub role: String,
+    #[serde(default, deserialize_with = "deserialize_nullable_content")]
     pub content: Content,
     pub name: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+}
+
+impl Default for Content {
+    fn default() -> Self {
+        Content::Text(String::new())
+    }
+}
+
+fn deserialize_nullable_content<'de, D>(deserializer: D) -> Result<Content, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Content>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -46,11 +116,26 @@ pub enum MultimodalContent {
     Text { text: String },
     #[serde(rename = "image_url")]
     ImageUrl { image_url: ImageUrl },
+    #[serde(rename = "input_audio")]
+    InputAudio { input_audio: InputAudio },
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ImageUrl {
     pub url: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct InputAudio {
+    pub data: String,
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct StreamOptions {
+    #[serde(default)]
+    pub include_usage: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -80,6 +165,8 @@ pub struct ChatCompletionChoice {
 pub struct ChatCompletionChoiceMessage {
     pub role: String,
     pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -96,6 +183,8 @@ pub struct ChatCompletionChunk {
     pub created: u64,
     pub model: String,
     pub choices: Vec<ChatCompletionChunkChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Serialize)]
@@ -109,6 +198,8 @@ pub struct ChatCompletionChunkChoice {
 pub struct ChatCompletionChunkDelta {
     pub role: Option<String>,
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallDelta>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -263,6 +354,65 @@ mod tests {
                 assert_eq!(parts.len(), 2);
                 assert!(matches!(parts[0], MultimodalContent::Text { .. }));
                 assert!(matches!(parts[1], MultimodalContent::ImageUrl { .. }));
+            }
+            _ => panic!("expected multimodal content"),
+        }
+    }
+
+    #[test]
+    fn deserializes_openai_tools_and_null_assistant_content() {
+        let raw = r#"
+        {
+          "model": "qwen3-32b",
+          "messages": [
+            {"role": "user", "content": "list files"},
+            {"role": "assistant", "content": null, "tool_calls": [
+              {"id": "call_0", "type": "function", "function": {"name": "list_dir", "arguments": "{\"path\":\".\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_0", "name": "list_dir", "content": "src/\nCargo.toml"}
+          ],
+          "tools": [
+            {
+              "type": "function",
+              "function": {
+                "name": "list_dir",
+                "description": "List files",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+              }
+            }
+          ]
+        }
+        "#;
+
+        let req: ChatCompletionRequest = serde_json::from_str(raw).expect("valid tools json");
+        assert_eq!(req.messages.len(), 3);
+        assert_eq!(req.tools.as_ref().map(|t| t.len()), Some(1));
+        assert_eq!(req.messages[1].tool_calls.as_ref().map(|t| t.len()), Some(1));
+        assert_eq!(req.messages[2].tool_call_id.as_deref(), Some("call_0"));
+    }
+
+    #[test]
+    fn deserializes_input_audio_multimodal_content() {
+        let raw = r#"
+        {
+          "model": "gemma4-12b",
+          "messages": [
+            {
+              "role": "user",
+              "content": [
+                {"type": "text", "text": "Transcribe this audio."},
+                {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+              ]
+            }
+          ]
+        }
+        "#;
+
+        let req: ChatCompletionRequest = serde_json::from_str(raw).expect("valid audio json");
+        match &req.messages[0].content {
+            Content::Multimodal(parts) => {
+                assert_eq!(parts.len(), 2);
+                assert!(matches!(parts[1], MultimodalContent::InputAudio { .. }));
             }
             _ => panic!("expected multimodal content"),
         }

@@ -62,13 +62,6 @@ impl TaskQueue {
             anyhow::bail!("Task '{}' depends on itself", task.id);
         }
 
-        // Check all dependencies exist or are being added
-        for dep in &task.depends_on {
-            if dep == &task.id {
-                anyhow::bail!("Task '{}' depends on itself", task.id);
-            }
-        }
-
         // Set initial status
         if task.depends_on.is_empty() {
             task.status = TaskStatus::Pending;
@@ -102,10 +95,15 @@ impl TaskQueue {
 
     /// Load tasks from a list, resolving title-based dependencies to IDs.
     pub fn load_tasks(&mut self, tasks: Vec<Task>) -> anyhow::Result<()> {
-        // Build title→id map
+        // Build title→id map and known IDs set
         let title_to_id: HashMap<String, String> = tasks
             .iter()
             .map(|t| (t.title.clone(), t.id.clone()))
+            .collect();
+        let known_ids: HashSet<String> = tasks
+            .iter()
+            .map(|t| t.id.clone())
+            .chain(self.tasks.keys().cloned())
             .collect();
 
         for mut task in tasks {
@@ -120,6 +118,16 @@ impl TaskQueue {
                         .unwrap_or_else(|| dep.clone())
                 })
                 .collect();
+
+            for dep in &task.depends_on {
+                if !known_ids.contains(dep) {
+                    anyhow::bail!(
+                        "Task '{}' depends on unknown task '{}'",
+                        task.title,
+                        dep
+                    );
+                }
+            }
 
             self.add(task)?;
         }
@@ -362,6 +370,15 @@ mod tests {
         q.add(Task::new("t1", "A", "")).unwrap();
         q.add(Task::new("t2", "B", "")).unwrap();
         assert_eq!(q.next_ready().len(), 2);
+    }
+
+    #[test]
+    fn load_tasks_rejects_unknown_dependency() {
+        let mut q = TaskQueue::new();
+        let mut t1 = Task::new("t1", "Build", "");
+        t1.depends_on = vec!["Nonexistent Task".to_string()];
+        let err = q.load_tasks(vec![t1]).expect_err("must reject unknown dep");
+        assert!(err.to_string().contains("unknown task"));
     }
 
     #[test]

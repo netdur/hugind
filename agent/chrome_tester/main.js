@@ -172,6 +172,19 @@ async function runAgent(goal, startUrl, maxSteps, config, actions) {
     const llmLatency = nowMs() - llmStart;
 
     const actionStart = nowMs();
+
+    // Resolve real DOM xpath for uid-targeted actions
+    const targetUid = decision.uid || null;
+    if (targetUid) {
+      try {
+        const xpath = await actions.resolveUidXPath(targetUid);
+        print(`[xpath] uid=${targetUid} -> ${xpath || "NOT_FOUND"}`);
+        if (xpath) decision.xpath = xpath;
+      } catch (xpathErr) {
+        print(`[xpath] uid=${targetUid} -> ERROR: ${xpathErr}`);
+      }
+    }
+
     let result;
     try {
       result = await executeDecision(actions, decision);

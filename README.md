@@ -201,13 +201,15 @@ Enable `HUGIND_TRACE=1` for detailed execution tracing.
 
 ## Docs
 
+* [ACP Bridge](docs/acp.md) -- Agent Client Protocol stdio bridge for desktop clients (Desk420, Zed, etc.)
 * [Agent Manifest](docs/agent_manifest.md) -- `agent.yaml` format, permissions, dependencies
 * [CLI Overview](docs/cli.md) -- top-level commands
 * [CLI: agent](docs/cli_agent.md) -- run, install, list, remove, team
 * [CLI: config](docs/cli_config.md) -- list, validate, init, defaults, info
 * [CLI: model](docs/cli_model.md) -- add, show, remove, migrate
 * [CLI: server](docs/cli_server.md) -- start, list, stop
-* [HTTP API](docs/http_api.md) -- endpoints, request/response shapes, sessions
+* [Enterprise Server](docs/enterprise_server.md) -- on-prem deployment, RBAC, isolation, observability
+* [HTTP API](docs/http_api.md) -- endpoints, tools/tool_calls, usage, sessions, RBAC
 * [JavaScript Runtime](docs/js_runtime.md) -- execution model, globals, capabilities
 * [Server Config](docs/server_config.md) -- config sections, defaults, path resolution
 * [Skills](docs/skills.md) -- installable instruction packages for agents

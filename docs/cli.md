@@ -21,6 +21,7 @@ configurations, models, and a server. If a command fails,
 - `hugind model ...` -- add, show, list, remove, migrate
 - `hugind server ...` -- start, list, stop
 - `hugind stdio` -- stdio bridge for desktop/app integration
+- `hugind acp` -- ACP (Agent Client Protocol) server over stdio for desktop clients (e.g. Desk420)
 
 ### `hugind agent`
 
@@ -42,9 +43,16 @@ See `docs/cli_server.md`.
 
 See `docs/stdio_bridge.md`.
 
+### `hugind acp`
+
+See `docs/acp.md`.
+
 ## ENVIRONMENT
 
 - `HUGIND_TRACE=1` -- enable trace output for agentic execution
+- `HUGIND_URL` -- default server base URL for `hugind acp`
+- `HUGIND_API_KEY` -- bearer API key for `hugind acp`
+- `HUGIND_MODEL` -- default model ID for `hugind acp`
 
 ## HELP
 

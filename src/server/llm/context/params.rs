@@ -28,6 +28,8 @@ pub struct ContextParams {
     pub op_offload: bool,
     pub swa_full: bool,
     pub kv_unified: bool,
+    pub moe_cache_size: usize,
+    pub moe_cache_cpu_share: f32,
 
     pub no_perf: bool,
 }
@@ -54,7 +56,7 @@ impl Default for ContextParams {
                 yarn_beta_fast: defaults.yarn_beta_fast,
                 yarn_beta_slow: defaults.yarn_beta_slow,
                 yarn_orig_ctx: defaults.yarn_orig_ctx,
-                defrag_thold: defaults.defrag_thold,
+                defrag_thold: -1.0,
                 cb_eval: defaults.cb_eval,
                 cb_eval_user_data: defaults.cb_eval_user_data,
                 type_k: defaults.type_k,
@@ -65,6 +67,8 @@ impl Default for ContextParams {
                 op_offload: defaults.op_offload,
                 swa_full: defaults.swa_full,
                 kv_unified: defaults.kv_unified,
+                moe_cache_size: defaults.moe_cache_size,
+                moe_cache_cpu_share: defaults.moe_cache_cpu_share,
 
                 no_perf: defaults.no_perf,
             }
@@ -93,7 +97,7 @@ impl ContextParams {
             params.yarn_beta_fast = self.yarn_beta_fast;
             params.yarn_beta_slow = self.yarn_beta_slow;
             params.yarn_orig_ctx = self.yarn_orig_ctx;
-            params.defrag_thold = self.defrag_thold;
+            // defrag_thold was removed in llama.cpp v1.0.0
             params.cb_eval = self.cb_eval;
             params.cb_eval_user_data = self.cb_eval_user_data;
             params.type_k = self.type_k;
@@ -104,6 +108,8 @@ impl ContextParams {
             params.op_offload = self.op_offload;
             params.swa_full = self.swa_full;
             params.kv_unified = self.kv_unified;
+            params.moe_cache_size = self.moe_cache_size;
+            params.moe_cache_cpu_share = self.moe_cache_cpu_share;
 
             params.no_perf = self.no_perf;
             params

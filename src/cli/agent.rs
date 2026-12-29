@@ -8,10 +8,8 @@ use tempfile::TempDir;
 use zip::read::ZipArchive;
 
 use crate::core::config::agent::{
-    AgentConfig, FileSystemPermission, NetPermissions, Permissions, ShellPermission,
+    AgentConfig, FileSystemPermission, NetPermissions, ShellPermission,
 };
-use crate::core::orchestrator::memory::SharedMemory;
-use crate::core::orchestrator::messaging::MessageBus;
 use crate::shared::paths;
 
 pub async fn run(
@@ -37,16 +35,16 @@ pub async fn install(path: String) -> Result<()> {
             download_agent(&path).await?
         }
     } else if is_zip_path(&path) {
-        let root = extract_local_zip_agent(&path)?;
+        let (root, temp) = extract_local_zip_agent(&path)?;
         let config = AgentConfig::load_from_dir(&root)?;
-        (root, config, None)
+        (root, config, Some(temp))
     } else {
         let root = resolve_local_agent_root(&path)?;
         let config = AgentConfig::load_from_dir(&root)?;
         (root, config, None)
     };
 
-    print_permissions(&config.permissions)?;
+    print_permissions(&config)?;
     let confirm = Confirm::new("Grant these permissions and install this agent?")
         .with_default(false)
         .prompt()?;
@@ -151,8 +149,8 @@ pub async fn team(
     let user_cwd = std::env::current_dir()
         .map_err(|e| anyhow::anyhow!("Failed to get current directory: {}", e))?;
 
-    // Create a shared fresh session for the team — all agents reuse the same KV cache
-    let team_session_id = format!("team-{}", uuid::Uuid::new_v4());
+    // Unique run ID for per-task fresh sessions (avoid concurrent KV cache races)
+    let team_run_id = uuid::Uuid::new_v4().to_string();
 
     let agent_paths: Vec<String> = agents_csv
         .split(',')
@@ -183,7 +181,7 @@ pub async fn team(
             config.name.clone()
         };
         // Use agent description if available, otherwise empty
-        let description = String::new();
+        let description = config.description.clone().unwrap_or_default();
         roster.push((name.clone(), description));
         agent_dirs.push((name, dir));
     }
@@ -314,7 +312,7 @@ pub async fn team(
             let sem = semaphore.clone();
             let dir_map = agent_dir_map.clone();
             let cwd = user_cwd.clone();
-            let session_id = team_session_id.clone();
+            let task_session_id = format!("team-{}-{}", team_run_id, task.id);
 
             let handle = std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -342,10 +340,10 @@ pub async fn team(
                         AgentConfig::load_from_dir(&agent_dir).unwrap_or_default();
                     let entry = agent_dir.join(&config.entry_point);
 
-                    // Set shared team session — fresh, deleted after team completes
+                    // Give each concurrent task its own fresh session (cleaned up by run_agent)
                     config.runtime_session = Some(crate::core::config::agent::RuntimeSession {
                         mode: crate::core::config::agent::SessionMode::Fresh,
-                        id: Some(session_id.clone()),
+                        id: Some(task_session_id),
                     });
 
                     // Override shell working_dir to user's cwd
@@ -363,15 +361,19 @@ pub async fn team(
                         "--task-description".to_string(), task.description.clone(),
                     ];
 
-                    let team_ctx = crate::core::orchestrator::context::TeamContext::new(
-                        agent_name, memory.clone(), messages.clone(),
-                    );
-
-                    // Use user's cwd as the runtime working directory, not the agent's own dir
-                    let result = run_agent_with_team(
-                        &agent_dir, &entry, &cwd, &mut config,
-                        task_args, None, &memory, &messages, &team_ctx,
-                    ).await;
+                    // Use the unified runner so team agents share thinking-tag stripping,
+                    // skills, events, WASM support, max_turns, and session cleanup.
+                    let result = crate::core::orchestrator::runner::run_agent(
+                        &agent_dir,
+                        &entry,
+                        &cwd,
+                        &mut config,
+                        task_args,
+                        None,
+                        &memory,
+                        &messages,
+                    )
+                    .await;
 
                     (task.id.clone(), task.title.clone(), agent_name.to_string(), result)
                 })
@@ -403,7 +405,7 @@ pub async fn team(
     let failed: Vec<&crate::core::orchestrator::task::Task> = queue
         .all_tasks()
         .into_iter()
-        .filter(|t| t.status == TaskStatus::Failed)
+        .filter(|t| t.status != TaskStatus::Completed)
         .collect();
     let success = failed.is_empty();
 
@@ -445,241 +447,7 @@ pub async fn team(
 
     events.emit(EventKind::WorkflowComplete { success });
 
-    // Clean up the shared team session
-    let mut cleanup_config = AgentConfig::default();
-    if let Some(ref backend_name) = backend {
-        cleanup_config.backend = Some(serde_yaml::Value::Mapping({
-            let mut m = serde_yaml::Mapping::new();
-            m.insert(
-                serde_yaml::Value::String("config".to_string()),
-                serde_yaml::Value::String(backend_name.clone()),
-            );
-            m
-        }));
-    }
-    cleanup_config.runtime_session = Some(crate::core::config::agent::RuntimeSession {
-        mode: crate::core::config::agent::SessionMode::Fresh,
-        id: Some(team_session_id.clone()),
-    });
-    if let Ok(backend) = prepare_backend(&mut cleanup_config) {
-        let url = format!("{}/state/{}", backend.base_url.trim_end_matches('/'), team_session_id);
-        let _ = reqwest::Client::new().delete(&url).send().await;
-    }
-
     Ok(())
-}
-
-/// Run an agent with full team context (used by the team command).
-async fn run_agent_with_team(
-    agent_root: &Path,
-    entry_path: &Path,
-    runtime_cwd: &Path,
-    config: &mut AgentConfig,
-    args_vec: Vec<String>,
-    logger: Option<crate::shared::logging::RunLogger>,
-    memory: &SharedMemory,
-    messages: &MessageBus,
-    team_ctx: &crate::core::orchestrator::context::TeamContext,
-) -> Result<serde_json::Value> {
-    use crate::core::config::backend::prepare_backend;
-
-    if !entry_path.exists() {
-        anyhow::bail!("Entry point not found: {}", entry_path.display());
-    }
-
-    let backend = prepare_backend(config)?;
-
-    // Health check
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    client
-        .get(&backend.health_url)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| anyhow::anyhow!("Server not reachable at {}: {}", backend.health_url, e))?;
-
-    let msg_context = messages.format_for_prompt(&team_ctx.agent_name);
-    let mem_summary = memory.summary();
-
-    let initial_data = serde_json::json!({
-        "args": args_vec,
-        "meta": {
-            "session": config.runtime_session.clone(),
-        },
-        "team": {
-            "memory": memory.to_json(),
-            "memory_summary": mem_summary,
-            "messages": msg_context,
-        }
-    });
-
-    let js = crate::core::js::runtime::JsRuntime::new_with_team(
-        agent_root.to_path_buf(),
-        runtime_cwd.to_path_buf(),
-        config,
-        logger.clone(),
-        Some(team_ctx),
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("Runtime error: {}", e))?;
-
-    if config.mode == crate::core::config::agent::AgentMode::Agentic {
-        use crate::core::orchestrator::agentic::ToolRegistry;
-        use crate::core::js::capabilities::agentic as agentic_cap;
-        use crate::core::orchestrator::agentic::{parse_tool_calls, strip_tool_calls};
-        use crate::core::config::backend::prepare_backend as prep_backend;
-
-        let registry = ToolRegistry::new();
-        agentic_cap::install(js.context(), &registry, logger.clone())
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to install agentic globals: {}", e))?;
-
-        // Run entry point to register tools and system prompt
-        let _ = js.run_module(entry_path, initial_data).await
-            .map_err(|e| anyhow::anyhow!("Agent setup error: {}", e))?;
-        js.wait_idle().await;
-
-        // Build user prompt from task args
-        let mut user_prompt = String::new();
-        if !mem_summary.is_empty() {
-            user_prompt.push_str(&mem_summary);
-            user_prompt.push_str("\n\n");
-        }
-        if !msg_context.is_empty() {
-            user_prompt.push_str(&msg_context);
-            user_prompt.push_str("\n\n");
-        }
-        // Extract task description from args
-        let mut i = 0;
-        while i < args_vec.len() {
-            if (args_vec[i] == "--task-description" || args_vec[i] == "--prompt") && i + 1 < args_vec.len() {
-                user_prompt.push_str(&args_vec[i + 1]);
-                break;
-            }
-            i += 1;
-        }
-        if user_prompt.trim().is_empty() {
-            user_prompt = args_vec.join(" ");
-        }
-
-        // Build system prompt with tool descriptions
-        let mut system = registry.get_system_prompt().unwrap_or_default();
-        let tools_section = registry.tools_prompt();
-        if !tools_section.is_empty() {
-            system.push_str(&tools_section);
-        }
-
-        let backend2 = prep_backend(config)?;
-        let llm_url = format!("{}/chat/completions", backend2.base_url.trim_end_matches('/'));
-        let model = backend2.model.as_deref().unwrap_or("default").to_string();
-        let max_turns = config.max_turns.unwrap_or(10) as usize;
-        // NOTE: long request timeout so slow LLM generations don't stall,
-        // but finite so a hung server eventually errors out.
-        let http_client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(300))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-
-        let trace = std::env::var("HUGIND_TRACE").map(|v| v == "1" || v == "true").unwrap_or(false);
-
-        let mut messages: Vec<serde_json::Value> = Vec::new();
-        if !system.is_empty() {
-            messages.push(serde_json::json!({"role": "system", "content": system}));
-        }
-        messages.push(serde_json::json!({"role": "user", "content": user_prompt}));
-
-        if trace {
-            eprintln!("[team-trace] loop: url={} model={} max_turns={}", llm_url, model, max_turns);
-            eprintln!("[team-trace] === SYSTEM PROMPT (len={}) ===\n{}\n[team-trace] === END SYSTEM ===", system.len(), system);
-            eprintln!("[team-trace] === USER PROMPT (len={}) ===\n{}\n[team-trace] === END USER ===", user_prompt.len(), user_prompt);
-        }
-
-        let mut final_text = String::new();
-
-        for turn in 0..max_turns {
-            if trace {
-                eprintln!("[team-trace] turn {}/{}: sending {} messages", turn, max_turns, messages.len());
-            }
-
-            let body = serde_json::json!({
-                "model": model,
-                "messages": messages,
-                "stream": false,
-            });
-
-            let mut request = http_client.post(&llm_url).json(&body);
-            if let Some(session) = config.runtime_session.as_ref().and_then(|s| s.id.as_deref()) {
-                request = request.header("X-Session-ID", session);
-            }
-
-            let llm_start = std::time::Instant::now();
-            let resp = request.send().await
-                .map_err(|e| anyhow::anyhow!("LLM request failed: {}", e))?;
-            if trace {
-                eprintln!("[team-trace] turn {}: response {} in {:.1}s", turn, resp.status(), llm_start.elapsed().as_secs_f64());
-            }
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
-                anyhow::bail!("LLM error: {} {}", status, text);
-            }
-
-            let resp_json: serde_json::Value = resp.json().await?;
-            let content = resp_json.get("choices").and_then(|c| c.get(0))
-                .and_then(|c| c.get("message")).and_then(|m| m.get("content"))
-                .and_then(|c| c.as_str()).unwrap_or("");
-            if trace {
-                eprintln!("[team-trace] turn {}: content_len={} preview={}", turn, content.len(), &content[..content.len().min(150)]);
-            }
-
-            messages.push(serde_json::json!({"role": "assistant", "content": content}));
-
-            let tool_calls = parse_tool_calls(content);
-            if trace {
-                eprintln!("[team-trace] turn {}: {} tool calls parsed", turn, tool_calls.len());
-            }
-            if tool_calls.is_empty() {
-                final_text = strip_tool_calls(content);
-                break;
-            }
-
-            // Execute tool calls locally
-            let mut results = Vec::new();
-            for tc in &tool_calls {
-                let args_str = serde_json::to_string(&tc.args).unwrap_or_default();
-                if trace {
-                    eprintln!("[team-trace] turn {}: exec {} args={}", turn, tc.name, &args_str[..args_str.len().min(80)]);
-                }
-                let tool_start = std::time::Instant::now();
-                let result = crate::core::orchestrator::runner::execute_js_tool_pub(
-                    &js, &tc.name, &args_str,
-                ).await;
-                let result_str = result.unwrap_or_else(|e| format!("Error: {}", e));
-                if trace {
-                    eprintln!("[team-trace] turn {}: {} done in {:.1}s len={}", turn, tc.name, tool_start.elapsed().as_secs_f64(), result_str.len());
-                }
-                results.push(format!("[{}] {}", tc.name, result_str));
-            }
-
-            messages.push(serde_json::json!({
-                "role": "user",
-                "content": format!("Tool results:\n\n{}", results.join("\n\n")),
-            }));
-        }
-
-        Ok(serde_json::Value::String(final_text))
-    } else {
-        let result = js
-            .run_module(entry_path, initial_data)
-            .await
-            .map_err(|e| anyhow::anyhow!("Execution error: {}", e));
-        js.wait_idle().await;
-        result
-    }
 }
 
 fn is_url(input: &str) -> bool {
@@ -711,7 +479,7 @@ fn is_zip_path(path: &str) -> bool {
     path.to_lowercase().ends_with(".zip")
 }
 
-fn extract_local_zip_agent(path: &str) -> Result<PathBuf> {
+fn extract_local_zip_agent(path: &str) -> Result<(PathBuf, TempDir)> {
     let zip_path = PathBuf::from(path)
         .canonicalize()
         .with_context(|| format!("Failed to resolve zip path {}", path))?;
@@ -719,7 +487,7 @@ fn extract_local_zip_agent(path: &str) -> Result<PathBuf> {
     let root = temp.path().to_path_buf();
     extract_zip(&zip_path, &root)?;
     let agent_root = find_agent_root(&root)?;
-    Ok(agent_root)
+    Ok((agent_root, temp))
 }
 
 async fn download_agent(path: &str) -> Result<(PathBuf, AgentConfig, Option<TempDir>)> {
@@ -735,8 +503,20 @@ async fn download_agent(path: &str) -> Result<(PathBuf, AgentConfig, Option<Temp
     fs::write(root.join("agent.yaml"), agent_yaml)?;
 
     let config = AgentConfig::load_from_dir(&root)?;
+    let entry_rel = Path::new(&config.entry_point);
+    if entry_rel.is_absolute()
+        || entry_rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        anyhow::bail!(
+            "Invalid entry_point '{}' in agent.yaml: must be a relative path inside the agent directory",
+            config.entry_point
+        );
+    }
+
     let entry_url = base_url.join(&config.entry_point)?;
-    let entry_path = root.join(&config.entry_point);
+    let entry_path = root.join(entry_rel);
     if let Some(parent) = entry_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -907,30 +687,88 @@ fn find_agent_root(root: &Path) -> Result<PathBuf> {
     found.ok_or_else(|| anyhow::anyhow!("agent.yaml not found in zip"))
 }
 
-fn print_permissions(perms: &Option<Permissions>) -> Result<()> {
+fn print_permissions(config: &AgentConfig) -> Result<()> {
     println!("\nRequested permissions:");
-    if perms.is_none() {
-        println!("- No special permissions requested");
-        return Ok(());
-    }
+    if let Some(perms) = &config.permissions {
+        if let Some(net) = &perms.network {
+            print_net_permissions(net);
+        } else {
+            println!("- Network access: No");
+        }
 
-    let perms = perms.as_ref().unwrap();
-    if let Some(net) = &perms.network {
-        print_net_permissions(net);
+        if let Some(fs_perm) = &perms.filesystem {
+            print_fs_permissions(fs_perm);
+        } else {
+            println!("- File access: No");
+        }
+
+        if let Some(shell) = &perms.shell {
+            print_shell_permissions(shell);
+        } else {
+            println!("- Run system commands: No");
+        }
     } else {
         println!("- Network access: No");
-    }
-
-    if let Some(fs_perm) = &perms.filesystem {
-        print_fs_permissions(fs_perm);
-    } else {
         println!("- File access: No");
+        println!("- Run system commands: No");
     }
 
-    if let Some(shell) = &perms.shell {
-        print_shell_permissions(shell);
-    } else {
-        println!("- Run system commands: No");
+    // Surface MCP server dependencies (these spawn external processes!)
+    if let Some(deps) = &config.dependencies {
+        if let Some(mcp_list) = deps.get("mcp").and_then(|v| v.as_sequence()) {
+            if !mcp_list.is_empty() {
+                println!("- MCP servers (spawns external commands):");
+                for item in mcp_list {
+                    let name = item
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("<unnamed>");
+                    let cmd = item
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("<none>");
+                    let args: Vec<&str> = item
+                        .get("args")
+                        .and_then(|v| v.as_sequence())
+                        .map(|seq| seq.iter().filter_map(|v| v.as_str()).collect())
+                        .unwrap_or_default();
+                    if args.is_empty() {
+                        println!("    * {}: {}", name, cmd);
+                    } else {
+                        println!("    * {}: {} {}", name, cmd, args.join(" "));
+                    }
+                }
+            }
+        }
+    }
+
+    // Surface WASM mounts
+    if let Some(wasm) = &config.wasm {
+        if let Some(mounts) = &wasm.mounts {
+            if !mounts.is_empty() {
+                println!("- WASM directory mounts:");
+                for m in mounts {
+                    println!("    * {} -> {}", m.host, m.guest);
+                }
+            }
+        }
+    }
+
+    // Surface requested environment variables
+    if let Some(env_vars) = &config.env {
+        if !env_vars.is_empty() {
+            let names: Vec<String> = env_vars
+                .iter()
+                .filter_map(|v| {
+                    v.as_str().map(String::from).or_else(|| {
+                        v.get("name").and_then(|n| n.as_str()).map(String::from)
+                    })
+                })
+                .collect();
+            if !names.is_empty() {
+                println!("- Environment variables: {}", names.join(", "));
+            }
+        }
     }
 
     Ok(())

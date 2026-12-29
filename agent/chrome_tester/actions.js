@@ -987,6 +987,169 @@ export function createActions(config) {
     return lines.join("\n");
   }
 
+  // Find a node's role, name, and position index among same-role nodes in the a11y tree
+  function findNodeInfo(uid) {
+    if (!lastSnapshotTree || !uid) return null;
+    // First collect all nodes of each role in tree order
+    const roleCounters = {};
+    let result = null;
+    function visit(node) {
+      if (!node || result) return;
+      const role = String(node.role || "").toLowerCase().trim();
+      const name = node.name ? String(node.name).trim() : "";
+      if (role) {
+        roleCounters[role] = (roleCounters[role] || 0) + 1;
+      }
+      if (String(node.id || "").trim() === String(uid).trim()) {
+        result = {
+          role, name, roleIndex: roleCounters[role] || 1,
+          url: node.url ? String(node.url).trim() : "",
+          description: node.description ? String(node.description).trim() : "",
+        };
+        return;
+      }
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) {
+          visit(child);
+          if (result) return;
+        }
+      }
+    }
+    visit(lastSnapshotTree);
+    return result;
+  }
+
+  // Resolve a real DOM xpath for a uid by matching the a11y node's role/name against the live page
+  async function resolveUidXPath(uid) {
+    if (!capabilities || !capabilities.evaluate) return null;
+    const info = findNodeInfo(uid);
+    if (!info) return null;
+
+    const script = `() => {
+  const targetRole = ${JSON.stringify(info.role)};
+  const targetName = ${JSON.stringify(info.name)};
+  const targetUrl = ${JSON.stringify(info.url)};
+  const targetDesc = ${JSON.stringify(info.description)};
+  const targetRoleIndex = ${info.roleIndex};
+
+  function getXPath(el) {
+    if (!el || el === document) return "";
+    const parts = [];
+    while (el && el.nodeType === 1) {
+      let tag = el.tagName.toLowerCase();
+      let idx = 1;
+      let sib = el.previousElementSibling;
+      while (sib) { if (sib.tagName === el.tagName) idx++; sib = sib.previousElementSibling; }
+      let count = 0;
+      let s = el.parentElement ? el.parentElement.firstElementChild : null;
+      while (s) { if (s.tagName === el.tagName) count++; s = s.nextElementSibling; }
+      parts.unshift(count > 1 ? tag + "[" + idx + "]" : tag);
+      el = el.parentElement;
+    }
+    return "/" + parts.join("/");
+  }
+
+  const roleSelectors = {
+    link: 'a[href],[role="link"]',
+    button: 'button,[role="button"],input[type="button"],input[type="submit"]',
+    textbox: 'input:not([type]),input[type="text"],input[type="email"],input[type="password"],input[type="url"],input[type="tel"],input[type="number"],textarea,[role="textbox"]',
+    searchbox: 'input[type="search"],[role="searchbox"]',
+    checkbox: 'input[type="checkbox"],[role="checkbox"]',
+    radio: 'input[type="radio"],[role="radio"]',
+    combobox: 'select,[role="combobox"]',
+    img: 'img,[role="img"]',
+    image: 'img,[role="img"]',
+    heading: 'h1,h2,h3,h4,h5,h6,[role="heading"]',
+    tab: '[role="tab"]',
+    menuitem: '[role="menuitem"]',
+    option: 'option,[role="option"]',
+    switch: '[role="switch"]',
+    slider: 'input[type="range"],[role="slider"]',
+  };
+
+  function elName(el) {
+    const inputVal = (el.tagName === "INPUT" && (el.type === "button" || el.type === "submit")) ? (el.value || "") : "";
+    return (el.getAttribute("aria-label") || el.getAttribute("title") || el.getAttribute("alt") || inputVal || el.textContent || "")
+      .replace(/\\s+/g, " ")
+      .trim();
+  }
+
+  if (!targetRole) return null;
+  const escapedRole = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(targetRole) : targetRole.replace(/["\\\\]/g, "\\\\$&");
+  const sel = roleSelectors[targetRole] || '[role="' + escapedRole + '"]';
+  let candidates;
+  try {
+    candidates = Array.from(document.querySelectorAll(sel));
+  } catch (_e) {
+    return null;
+  }
+
+  // If we have a name, match exact first, then prefix, then substring
+  if (targetName) {
+    for (const el of candidates) {
+      const n = elName(el);
+      if (n === targetName) {
+        return { xpath: getXPath(el) };
+      }
+    }
+    const prefix = targetName.slice(0, 40);
+    for (const el of candidates) {
+      const n = elName(el);
+      if (n && n.startsWith(prefix)) {
+        return { xpath: getXPath(el) };
+      }
+    }
+    for (const el of candidates) {
+      const n = elName(el);
+      if (!n) continue;
+      if (n.includes(targetName) || (n.length >= 3 && targetName.includes(n))) {
+        return { xpath: getXPath(el) };
+      }
+    }
+  }
+
+  // Match by URL (reliable for links, skip generic fragment-only hrefs)
+  if (targetUrl && !targetUrl.match(/^[^?#]*#$/)) {
+    for (const el of candidates) {
+      const href = el.getAttribute("href") || "";
+      if (href === targetUrl || el.href === targetUrl) {
+        return { xpath: getXPath(el) };
+      }
+    }
+  }
+
+  // Match by aria-describedby / description
+  if (targetDesc) {
+    for (const el of candidates) {
+      const d = (el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
+      if (d === targetDesc) return { xpath: getXPath(el) };
+    }
+  }
+
+  // Last resort: use position index (Nth element of this role in DOM order)
+  if (targetRoleIndex > 0 && targetRoleIndex <= candidates.length) {
+    return { xpath: getXPath(candidates[targetRoleIndex - 1]) };
+  }
+
+  return null;
+}`;
+
+    const result = await evaluate(script);
+    if (!result.success) return null;
+    // Structured object result
+    const structured = extractAnyObject(result.data);
+    if (structured && typeof structured.xpath === "string" && structured.xpath.startsWith("/")) {
+      return structured.xpath;
+    }
+    // Direct string result
+    if (typeof result.data === "string" && result.data.startsWith("/")) return result.data;
+    // Fallback: extract xpath from MCP structured content / markdown code block
+    const haystack = JSON.stringify(result.data) + "\n" + (result.summary || "");
+    const m = haystack.match(/(\/html\/[a-zA-Z0-9_:\-\[\]\/]+)/);
+    if (m) return m[1];
+    return null;
+  }
+
   return {
     discoverCapabilities,
     capabilitySummary,
@@ -1009,5 +1172,6 @@ export function createActions(config) {
     openFreshTab,
     filterSnapshot,
     getFullSnapshot,
+    resolveUidXPath,
   };
 }

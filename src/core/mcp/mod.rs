@@ -158,7 +158,7 @@ impl McpClient {
         }
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::inherit());
+        cmd.stderr(Stdio::piped());
         // Ensure the MCP server child process is killed when this McpClient
         // is dropped (agent run finished). Without this, tokio::Child detaches
         // on drop and leaves zombie processes across runs.
@@ -175,6 +175,30 @@ impl McpClient {
             .stdout
             .take()
             .ok_or_else(|| anyhow::anyhow!("Failed to open stdout"))?;
+
+        // Pipe stderr through a filter to suppress noisy MCP server messages
+        if let Some(stderr) = child.stderr.take() {
+            let mcp_name = config.name.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                let mut buf = Vec::new();
+                loop {
+                    buf.clear();
+                    match reader.read_until(b'\n', &mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let line = String::from_utf8_lossy(&buf);
+                            let line = line.trim_end_matches(&['\r', '\n'][..]);
+                            // Suppress known noisy messages from Chrome DevTools MCP
+                            if line.contains("No handler registered for issue code") {
+                                continue;
+                            }
+                            eprintln!("[{}] {}", mcp_name, line);
+                        }
+                    }
+                }
+            });
+        }
 
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<serde_json::Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -264,11 +288,22 @@ impl McpClient {
             "method": method,
             "params": params
         });
-        self.send_message(&msg).await?;
+        if let Err(e) = self.send_message(&msg).await {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(e);
+        }
 
-        let response = rx
-            .await
-            .map_err(|_| anyhow::anyhow!("MCP server '{}' closed", self.name))?;
+        let response = match tokio::time::timeout(std::time::Duration::from_secs(60), rx).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(_)) => {
+                self.pending.lock().unwrap().remove(&id);
+                bail!("MCP server '{}' closed", self.name);
+            }
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&id);
+                bail!("MCP request '{}' to '{}' timed out after 60s", method, self.name);
+            }
+        };
 
         if let Some(err) = response.get("error") {
             let msg = err

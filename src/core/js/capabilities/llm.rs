@@ -298,35 +298,46 @@ impl Llm {
         }
 
         let mut content = String::new();
+        let mut line_buf = String::new();
         let mut stream = res.bytes_stream();
+
+        let mut process_sse_line = |line: &str| {
+            let line = line.trim_end_matches('\r');
+            if !line.starts_with("data: ") {
+                return;
+            }
+            let data_str = &line[6..];
+            if data_str.trim() == "[DONE]" {
+                return;
+            }
+            if let Ok(data) = serde_json::from_str::<serde_json::Value>(data_str) {
+                if let Some(delta) = data
+                    .get("choices")
+                    .and_then(|choices| choices.get(0))
+                    .and_then(|choice| choice.get("delta"))
+                    .and_then(|delta| delta.get("content"))
+                    .and_then(|content| content.as_str())
+                {
+                    content.push_str(delta);
+                    if let Some(cb) = &on_token {
+                        let _ = cb.call::<_, ()>((delta,));
+                    }
+                }
+            }
+        };
 
         while let Some(item) = stream.next().await {
             let chunk =
                 item.map_err(|e| rquickjs::Error::new_loading_message("LLM Error", e.to_string()))?;
-            let text = String::from_utf8_lossy(&chunk);
-            for line in text.lines() {
-                if !line.starts_with("data: ") {
-                    continue;
-                }
-                let data_str = &line[6..];
-                if data_str.trim() == "[DONE]" {
-                    continue;
-                }
-                if let Ok(data) = serde_json::from_str::<serde_json::Value>(data_str) {
-                    if let Some(delta) = data
-                        .get("choices")
-                        .and_then(|choices| choices.get(0))
-                        .and_then(|choice| choice.get("delta"))
-                        .and_then(|delta| delta.get("content"))
-                        .and_then(|content| content.as_str())
-                    {
-                        content.push_str(delta);
-                        if let Some(cb) = &on_token {
-                            let _ = cb.call::<_, ()>((delta,));
-                        }
-                    }
-                }
+            line_buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(nl_pos) = line_buf.find('\n') {
+                let line = line_buf[..nl_pos].to_string();
+                line_buf.drain(..=nl_pos);
+                process_sse_line(&line);
             }
+        }
+        if !line_buf.is_empty() {
+            process_sse_line(&line_buf);
         }
 
         if let Some(logger) = &self.logger {
@@ -399,6 +410,7 @@ pub async fn install(
 }
 
 async fn read_response_limited(res: reqwest::Response) -> Result<String> {
+    const MAX_LLM_RESPONSE_BYTES: usize = 50 * 1024 * 1024;
     let mut content = Vec::new();
     let mut stream = res.bytes_stream();
 
@@ -406,6 +418,15 @@ async fn read_response_limited(res: reqwest::Response) -> Result<String> {
         let chunk = item.map_err(|e| {
             rquickjs::Error::new_loading_message("Response Read Error", e.to_string())
         })?;
+        if content.len() + chunk.len() > MAX_LLM_RESPONSE_BYTES {
+            return Err(rquickjs::Error::new_loading_message(
+                "Response Read Error",
+                format!(
+                    "LLM response exceeded maximum size of {} bytes",
+                    MAX_LLM_RESPONSE_BYTES
+                ),
+            ));
+        }
         content.extend_from_slice(&chunk);
     }
 

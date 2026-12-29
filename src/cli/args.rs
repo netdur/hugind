@@ -36,6 +36,25 @@ pub enum Commands {
     },
 
     Stdio,
+
+    /// Run an ACP (Agent Client Protocol) JSON-RPC 2.0 server over stdio for desktop clients (e.g. Desk420)
+    Acp {
+        /// Hugind server base URL (local or centralized), e.g. https://llm.company.com/v1 (or set HUGIND_URL)
+        #[arg(long)]
+        url: Option<String>,
+
+        /// Bearer API key for the Hugind server (or set HUGIND_API_KEY)
+        #[arg(long)]
+        api_key: Option<String>,
+
+        /// Default model ID (or set HUGIND_MODEL)
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Maximum agentic turns per prompt
+        #[arg(long, default_value_t = 25)]
+        max_turns: usize,
+    },
 }
 
 #[derive(Subcommand, Debug)]

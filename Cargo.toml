@@ -32,7 +32,7 @@ axum = "0.7.7"
 tempfile = "3.24.0"
 zip = "2.2.0"
 semver = "1.0"
-llama-cpp = { git = "https://github.com/netdur/llama_cpp_rust", package = "llama-cpp", features = ["mtmd"] }
+llama-cpp = { git = "https://github.com/netdur/llama_cpp_rust", tag = "v1.2.0", package = "llama-cpp", features = ["mtmd"] }
 tower = { version = "0.4", features = ["util", "timeout", "limit"] }
 tower-http = { version = "0.5", features = ["trace", "cors"] }
 tracing = "0.1"
@@ -46,6 +46,7 @@ sha2 = "0.10"
 [features]
 default = []
 metal = ["llama-cpp/metal"]
+cuda = ["llama-cpp/cuda"]
 
 [dev-dependencies]
 tempfile = "3.24.0"

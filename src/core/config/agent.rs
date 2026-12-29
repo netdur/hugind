@@ -138,6 +138,8 @@ impl Default for AgentMode {
 pub struct AgentConfig {
     pub name: String,
     pub version: String,
+    #[serde(default)]
+    pub description: Option<String>,
     pub hugind_version: Option<String>,
     pub entry_point: String,
     #[serde(default)]
@@ -174,6 +176,7 @@ impl Default for AgentConfig {
         Self {
             name: "default".to_string(),
             version: "0.0.0".to_string(),
+            description: None,
             hugind_version: None,
             entry_point: "main.js".to_string(),
             mode: AgentMode::Script,

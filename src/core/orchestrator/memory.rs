@@ -1,7 +1,16 @@
+use crate::core::runtime::util::truncate_utf8_prefix;
 use parking_lot::RwLock;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() > max_bytes {
+        format!("{}...", truncate_utf8_prefix(s, max_bytes))
+    } else {
+        s.to_string()
+    }
+}
 
 /// Namespaced key-value store for cross-agent knowledge sharing.
 ///
@@ -73,20 +82,10 @@ impl SharedMemory {
             let entries = &by_agent[agent];
             for (key, value) in entries {
                 let preview = match value {
-                    JsonValue::String(s) => {
-                        if s.len() > 200 {
-                            format!("{}...", &s[..200])
-                        } else {
-                            s.clone()
-                        }
-                    }
+                    JsonValue::String(s) => truncate_utf8(s, 200),
                     other => {
                         let s = serde_json::to_string(other).unwrap_or_default();
-                        if s.len() > 200 {
-                            format!("{}...", &s[..200])
-                        } else {
-                            s
-                        }
+                        truncate_utf8(&s, 200)
                     }
                 };
                 out.push_str(&format!("- {}: {}\n", key, preview));

@@ -44,6 +44,7 @@ impl MultimodalContext {
         unsafe {
             let input_text = llama_cpp::mtmd_input_text {
                 text: c_text.as_ptr(),
+                text_len: c_text.as_bytes().len(),
                 add_special: true,
                 parse_special: true,
             };
@@ -167,10 +168,17 @@ pub struct Image {
 
 impl Image {
     pub fn from_bytes(ctx: &MultimodalContext, bytes: &[u8]) -> Result<Self> {
-        let ptr = unsafe {
-            llama_cpp::mtmd_helper_bitmap_init_from_buf(ctx.as_ptr(), bytes.as_ptr(), bytes.len())
+        let wrapper = unsafe {
+            let opt = llama_cpp::mtmd_helper_init_opt_default();
+            llama_cpp::mtmd_helper_bitmap_init_from_buf(
+                ctx.as_ptr(),
+                bytes.as_ptr(),
+                bytes.len(),
+                false,
+                opt,
+            )
         };
-        let non_null = ffi_guard::ensure_non_null(ptr, "Failed to load image from bytes")?;
+        let non_null = ffi_guard::ensure_non_null(wrapper.bitmap, "Failed to load image from bytes")?;
         Ok(Self { ptr: non_null })
     }
 

@@ -24,6 +24,41 @@ impl ConfigLoader {
         let host = raw.server.host;
         let port = raw.server.port;
         let api_key = trim_non_empty(raw.server.api_key);
+        let api_keys: Vec<ApiKeyEntry> = raw
+            .server
+            .api_keys
+            .into_iter()
+            .filter(|e| !e.id.trim().is_empty() && !e.key.trim().is_empty())
+            .collect();
+        let cors_allowed_origins: Vec<String> = raw
+            .server
+            .cors_allowed_origins
+            .into_iter()
+            .map(|o| o.trim().to_string())
+            .filter(|o| !o.is_empty())
+            .collect();
+        let request_timeout_secs = raw.server.request_timeout_secs.filter(|&s| s > 0);
+        let audit_log_path =
+            trim_non_empty(raw.server.audit_log_path).map(|p| resolve_path_relative(&p, path));
+        let max_concurrent_per_key = raw.server.max_concurrent_per_key.filter(|&n| n > 0);
+        let disable_disk_cache = raw
+            .server
+            .disable_disk_cache
+            .as_ref()
+            .and_then(Boolish::as_bool)
+            .unwrap_or(false);
+        let disk_cache_ttl_secs = raw.server.disk_cache_ttl_secs.filter(|&s| s > 0);
+        let model_routes: Vec<ModelRoute> = raw
+            .server
+            .model_routes
+            .into_iter()
+            .filter(|r| !r.model.trim().is_empty() && !r.upstream_url.trim().is_empty())
+            .map(|r| ModelRoute {
+                model: r.model.trim().to_string(),
+                upstream_url: r.upstream_url.trim().trim_end_matches('/').to_string(),
+                api_key: trim_non_empty(r.api_key),
+            })
+            .collect();
         let max_slots = raw.server.max_slots.unwrap_or(raw.context.n_seq_max);
 
         let system_prompt_file =
@@ -123,6 +158,14 @@ impl ConfigLoader {
             host,
             port,
             api_key,
+            api_keys,
+            cors_allowed_origins,
+            request_timeout_secs,
+            audit_log_path,
+            max_concurrent_per_key,
+            disable_disk_cache,
+            disk_cache_ttl_secs,
+            model_routes,
             max_slots,
             system_prompt,
             system_prompt_file,
@@ -167,6 +210,14 @@ struct RawServerSection {
     host: String,
     port: u16,
     api_key: Option<String>,
+    api_keys: Vec<ApiKeyEntry>,
+    cors_allowed_origins: Vec<String>,
+    request_timeout_secs: Option<u64>,
+    audit_log_path: Option<String>,
+    max_concurrent_per_key: Option<usize>,
+    disable_disk_cache: Option<Boolish>,
+    disk_cache_ttl_secs: Option<u64>,
+    model_routes: Vec<ModelRoute>,
     max_slots: Option<u32>,
     system_prompt: String,
     system_prompt_file: Option<String>,
@@ -184,6 +235,14 @@ impl Default for RawServerSection {
             host: "0.0.0.0".to_string(),
             port: 8080,
             api_key: None,
+            api_keys: Vec::new(),
+            cors_allowed_origins: Vec::new(),
+            request_timeout_secs: None,
+            audit_log_path: None,
+            max_concurrent_per_key: None,
+            disable_disk_cache: None,
+            disk_cache_ttl_secs: None,
+            model_routes: Vec::new(),
             max_slots: None,
             system_prompt: "You are a helpful assistant.".to_string(),
             system_prompt_file: None,

@@ -7,6 +7,14 @@ pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub api_key: Option<String>,
+    pub api_keys: Vec<ApiKeyEntry>,
+    pub cors_allowed_origins: Vec<String>,
+    pub request_timeout_secs: Option<u64>,
+    pub audit_log_path: Option<PathBuf>,
+    pub max_concurrent_per_key: Option<usize>,
+    pub disable_disk_cache: bool,
+    pub disk_cache_ttl_secs: Option<u64>,
+    pub model_routes: Vec<ModelRoute>,
     pub max_slots: u32,
     pub system_prompt: String,
     pub system_prompt_file: Option<PathBuf>,
@@ -29,6 +37,32 @@ pub struct ServerConfig {
     pub advanced_params: AdvancedParams,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ApiKeyRole {
+    #[default]
+    Inference,
+    Admin,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ApiKeyEntry {
+    pub id: String,
+    pub key: String,
+    #[serde(default)]
+    pub role: ApiKeyRole,
+    #[serde(default)]
+    pub max_concurrent_requests: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ModelRoute {
+    pub model: String,
+    pub upstream_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ModelParams {
@@ -41,6 +75,8 @@ pub struct ModelParams {
     pub main_gpu: i32,
     pub tensor_split: Vec<f32>,
     pub vocab_only: bool,
+    pub load_mode: Option<LoadMode>,
+    pub lazy_mode: LazyMode,
     pub use_mmap: bool,
     pub use_direct_io: bool,
     pub use_mlock: bool,
@@ -61,6 +97,8 @@ impl Default for ModelParams {
             main_gpu: 0,
             tensor_split: Vec::new(),
             vocab_only: false,
+            load_mode: None,
+            lazy_mode: LazyMode::Auto,
             use_mmap: true,
             use_direct_io: false,
             use_mlock: false,
@@ -106,6 +144,8 @@ pub struct ContextParams {
     pub offload_kqv: bool,
     pub kv_unified: bool,
     pub swa_full: bool,
+    pub moe_cache_mib: usize,
+    pub moe_cache_cpu_share: f32,
     pub op_offload: bool,
     pub embeddings: bool,
     pub no_perf: bool,
@@ -138,6 +178,8 @@ impl Default for ContextParams {
             offload_kqv: true,
             kv_unified: true,
             swa_full: true,
+            moe_cache_mib: 0,
+            moe_cache_cpu_share: 0.0,
             op_offload: true,
             embeddings: false,
             no_perf: false,
@@ -330,12 +372,37 @@ pub enum SplitMode {
     Row,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadMode {
+    #[default]
+    Auto,
+    None,
+    Mmap,
+    Mlock,
+    #[serde(alias = "mmap-mlock")]
+    MmapMlock,
+    #[serde(alias = "direct-io")]
+    DirectIo,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LazyMode {
+    Off,
+    #[default]
+    Auto,
+    On,
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheType {
     F32,
     #[default]
     F16,
+    #[serde(rename = "f8_e4m3")]
+    F8E4m3,
     Q4_0,
     Q4_1,
     Q5_0,
@@ -387,4 +454,28 @@ pub enum FlashAttnType {
 
 fn default_scale() -> f32 {
     1.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CacheType, ContextParams, LazyMode, LoadMode, ModelParams};
+
+    #[test]
+    fn parses_v120_model_and_context_config_options() {
+        let model: ModelParams = serde_yaml::from_str(
+            "load_mode: direct_io\nlazy_mode: on\n",
+        )
+        .expect("model params should deserialize");
+        assert_eq!(model.load_mode, Some(LoadMode::DirectIo));
+        assert_eq!(model.lazy_mode, LazyMode::On);
+
+        let ctx: ContextParams = serde_yaml::from_str(
+            "cache_type_k: f8_e4m3\ncache_type_v: f8_e4m3\nmoe_cache_mib: 2048\nmoe_cache_cpu_share: 0.25\n",
+        )
+        .expect("context params should deserialize");
+        assert!(matches!(ctx.type_k, CacheType::F8E4m3));
+        assert!(matches!(ctx.type_v, CacheType::F8E4m3));
+        assert_eq!(ctx.moe_cache_mib, 2048);
+        assert!((ctx.moe_cache_cpu_share - 0.25).abs() < f32::EPSILON);
+    }
 }

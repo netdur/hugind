@@ -68,6 +68,28 @@ impl ThinkingMarkers {
             Self::default()
         }
     }
+
+    /// Detect thinking markers from llama.cpp's chat template parser,
+    /// falling back to architecture heuristics if unavailable.
+    pub fn detect(model: &crate::llm::model::Model) -> Self {
+        #[cfg(test)]
+        if model.is_dummy() {
+            return Self::default();
+        }
+
+        if let Ok(meta) = llama_cpp::detect_chat_thinking_metadata(model.as_ptr(), None) {
+            if let (Some(open), Some(close)) = (meta.start_tag, meta.end_tag) {
+                return Self { open, close };
+            }
+        }
+
+        let arch = model
+            .get_metadata("general.architecture")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        Self::for_model_arch(&arch)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
